@@ -1,0 +1,9 @@
+streamlit>=1.37.0
+google-genai>=1.0.0
+google-cloud-storage>=2.18.0
+google-cloud-texttospeech>=2.16.0
+python-dotenv>=1.0.1
+pytest>=8.0.0
+pypdf>=5.0.0
+ebooklib>=0.18
+beautifulsoup4>=4.12.0
