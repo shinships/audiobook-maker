@@ -105,6 +105,8 @@ VOICE_OPTIONS = {
     ),
 }
 
+DEFAULT_VOICE_LABEL = "Dễ thương"
+
 
 @dataclass(frozen=True)
 class AppSettings:

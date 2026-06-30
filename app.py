@@ -12,6 +12,7 @@ import streamlit as st
 from ebook_maker import (
     DEFAULT_TRANSLATION_STYLE,
     DEFAULT_TTS_SPEED_LABEL,
+    DEFAULT_VOICE_LABEL,
     STYLE_GUIDES,
     TTS_SPEED_OPTIONS,
     VOICE_OPTIONS,
@@ -66,7 +67,7 @@ with left:
     voice_selection = st.selectbox(
         "Voice Selection",
         options=list(VOICE_OPTIONS.keys()),
-        index=0,
+        index=list(VOICE_OPTIONS.keys()).index(DEFAULT_VOICE_LABEL),
         format_func=lambda label: (
             f"{label} · {VOICE_OPTIONS[label].description} · {VOICE_OPTIONS[label].name}"
         ),
