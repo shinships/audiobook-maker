@@ -52,7 +52,8 @@ Dùng Vertex AI/Gemini với Google Cloud auth để hợp hướng trial credit
 - Hỗ trợ upload `.pdf` và `.epub`.
 - PDF được chia thành các file PDF nhỏ theo `PDF_PAGES_PER_TRANSLATION_CHUNK`, upload tạm lên GCS, gửi vào Gemini bằng `gs://...`, rồi xóa sau khi dịch nếu `KEEP_UPLOADED_PDFS=false`.
 - PDF/EPUB có text được gom thành chunk dưới `TRANSLATION_CHUNK_BYTE_LIMIT`, rồi gửi từng chunk sang Gemini.
-- Translation cache bật mặc định: mỗi chunk dịch xong được lưu dưới `TRANSLATION_CACHE_DIR`, nên retry cùng file/style/model sẽ dùng lại chunk đã dịch.
+- Để bản dịch nhất quán tone/thuật ngữ/xưng hô xuyên suốt cuốn sách, mỗi chunk được đưa `TRANSLATION_CONTINUITY_CHARS` ký tự cuối của chunk trước làm "bối cảnh liên tục" (chỉ để tham chiếu, không dịch lại). Đặt `0` để tắt.
+- Translation cache bật mặc định: mỗi chunk dịch xong được lưu dưới `TRANSLATION_CACHE_DIR`, nên retry cùng file/style/model sẽ dùng lại chunk đã dịch. Cache key gồm cả bối cảnh liên tục, nên chunk sẽ dịch lại nếu chunk trước đổi.
 - `GEMINI_THINKING_BUDGET=0` để job dịch chạy nhanh hơn, tránh timeout ở chunk dài.
 - Text dài được chia thành chunk dưới `TTS_CHUNK_BYTE_LIMIT`, mặc định `1800` bytes để tránh timeout với voice Chirp HD.
 - Mỗi câu TTS được bẻ dưới `TTS_SENTENCE_BYTE_LIMIT`, mặc định `900` bytes, để tránh lỗi câu quá dài khi ebook thiếu dấu câu.

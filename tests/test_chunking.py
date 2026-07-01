@@ -6,8 +6,10 @@ from ebook_maker import (
     TTS_SPEED_OPTIONS,
     VOICE_OPTIONS,
     AppSettings,
+    build_translation_prompt,
     byte_len,
     call_with_retry,
+    continuity_tail,
     detect_ebook_type,
     is_retryable_api_error,
     output_stem,
@@ -19,6 +21,7 @@ from ebook_maker import (
     split_translated_text_by_topics,
     split_text_for_tts,
     split_text_for_translation,
+    synthesize_audiobook_mp3,
     translate_chunks,
     translation_cache_key,
     TranslationChunk,
@@ -209,6 +212,91 @@ def test_translation_cache_roundtrip(tmp_path, monkeypatch):
     assert read_translation_cache(settings, cache_key) == "Xin chào thế giới"
 
 
+def test_continuity_tail_returns_full_text_when_short():
+    assert continuity_tail("Xin chào thế giới.", max_chars=100) == "Xin chào thế giới."
+
+
+def test_continuity_tail_trims_to_sentence_boundary():
+    text = "Câu một dài dòng ở đây. Câu hai là phần cuối cùng."
+
+    tail = continuity_tail(text, max_chars=30)
+
+    assert byte_len(tail) <= len(text.encode("utf-8"))
+    assert not tail.startswith("một")  # không bắt đầu giữa từ/câu
+    assert tail.endswith("phần cuối cùng.")
+
+
+def test_continuity_tail_disabled_with_zero():
+    assert continuity_tail("Nội dung bất kỳ.", max_chars=0) == ""
+
+
+def test_translate_chunks_disables_continuity_with_zero(tmp_path, monkeypatch):
+    settings = AppSettings(
+        project_id="test",
+        location="global",
+        bucket_name="bucket",
+        translation_cache_dir=str(tmp_path / "cache"),
+        enable_translation_cache=False,
+        translation_continuity_chars=0,
+    )
+    chunks = [
+        TranslationChunk(label="chương 1", text="First source."),
+        TranslationChunk(label="chương 2", text="Second source."),
+    ]
+    seen_contexts = []
+    outputs = iter(["Bản dịch một.", "Bản dịch hai."])
+
+    def fake_translate_text_chunk(**kwargs):
+        seen_contexts.append(kwargs["continuity_context"])
+        return next(outputs)
+
+    monkeypatch.setattr("ebook_maker.translate_text_chunk", fake_translate_text_chunk)
+
+    translate_chunks(chunks, "Gen-Z", settings, "EPUB", sha256_bytes(b"book"))
+
+    assert seen_contexts == ["", ""]  # tắt hoàn toàn, không chunk nào nhận bối cảnh
+
+
+def test_build_translation_prompt_includes_continuity_context():
+    without = build_translation_prompt("Gen-Z", "EPUB text", "chương 2", 2, 3)
+    with_context = build_translation_prompt(
+        "Gen-Z", "EPUB text", "chương 2", 2, 3, continuity_context="Bối cảnh trước đó."
+    )
+
+    assert "PREVIOUS_VIETNAMESE" not in without
+    assert "PREVIOUS_VIETNAMESE" in with_context
+    assert "Bối cảnh trước đó." in with_context
+
+
+def test_translate_chunks_threads_continuity_between_chunks(tmp_path, monkeypatch):
+    settings = AppSettings(
+        project_id="test",
+        location="global",
+        bucket_name="bucket",
+        translation_cache_dir=str(tmp_path / "cache"),
+        enable_translation_cache=False,
+        translation_continuity_chars=200,
+    )
+    chunks = [
+        TranslationChunk(label="chương 1", text="First source."),
+        TranslationChunk(label="chương 2", text="Second source."),
+    ]
+    seen_contexts = []
+    outputs = iter(["Bản dịch một.", "Bản dịch hai."])
+
+    def fake_translate_text_chunk(**kwargs):
+        seen_contexts.append(kwargs["continuity_context"])
+        return next(outputs)
+
+    monkeypatch.setattr("ebook_maker.translate_text_chunk", fake_translate_text_chunk)
+
+    result = translate_chunks(chunks, "Gen-Z", settings, "EPUB", sha256_bytes(b"book"))
+
+    assert result == ["Bản dịch một.", "Bản dịch hai."]
+    assert seen_contexts[0] == ""  # chunk đầu không có bối cảnh
+    assert seen_contexts[1] == "Bản dịch một."  # chunk sau nhận đuôi chunk trước
+
+
 def test_strip_id3v2_tag_removes_leading_tag():
     payload = b"\xff\xfbPAYLOAD"
     header = b"ID3" + bytes([3, 0, 0]) + bytes([0, 0, 0, 5]) + b"AAAAA"
@@ -324,6 +412,45 @@ def test_tts_cache_roundtrip(tmp_path):
     write_tts_cache(settings, cache_key, b"mp3bytes")
 
     assert read_tts_cache(settings, cache_key) == b"mp3bytes"
+
+
+def test_synthesize_audiobook_mp3_resplits_on_sentence_too_long_error(tmp_path, monkeypatch):
+    settings = AppSettings(
+        project_id="test",
+        location="global",
+        bucket_name="bucket",
+        tts_cache_dir=str(tmp_path / "tts-cache"),
+        enable_tts_cache=False,
+    )
+    calls = []
+
+    def fake_synthesize_with_gcloud_rest(chunks, selected_voice, speaking_rate, settings):
+        text = chunks[0]
+        calls.append(text)
+        if byte_len(text) > 250:
+            raise RuntimeError(
+                "Google Cloud TTS REST lỗi 400: "
+                '{"error": {"message": "This request contains sentences that are too long."}}'
+            )
+        return text.encode("utf-8")
+
+    monkeypatch.setattr("ebook_maker.synthesize_with_gcloud_rest", fake_synthesize_with_gcloud_rest)
+
+    # Abbreviation-heavy text (like a bibliography) that fits in one TTS chunk
+    # but trips Chirp3-HD's "sentences that are too long" check.
+    text = ("K. 2008. " * 40).strip()
+    audio_bytes, chunk_count = synthesize_audiobook_mp3(
+        text=text,
+        voice_label="Nam trẻ trung, rõ ràng",
+        speaking_rate=1.1,
+        settings=settings,
+    )
+
+    assert chunk_count == 1
+    assert len(calls) > 1
+    assert byte_len(calls[0]) > 250
+    assert all(byte_len(call) <= 250 for call in calls[1:])
+    assert audio_bytes == b"".join(piece.encode("utf-8") for piece in calls[1:])
 
 
 def test_split_translated_text_by_topics_skips_toc_page_numbers():

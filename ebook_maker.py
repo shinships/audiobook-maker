@@ -53,6 +53,14 @@ STYLE_GUIDES = {
     },
 }
 
+TRANSLATION_SYSTEM_INSTRUCTION = (
+    "You are a professional linguist and Vietnamese localization editor. "
+    "Your output must be publication-ready Vietnamese. "
+    "This is a book translated one chunk at a time: keep terminology, proper-noun "
+    "renderings, register/tone, and the Vietnamese address style (xưng hô) perfectly "
+    "consistent with the surrounding text so the whole book reads as one voice."
+)
+
 DEFAULT_TRANSLATION_STYLE = "Gen-Z"
 TTS_SPEED_OPTIONS = {
     "1.1x": 1.1,
@@ -132,6 +140,7 @@ class AppSettings:
     keep_uploaded_pdfs: bool = False
     api_max_retries: int = 4
     api_retry_base_delay_seconds: float = 1.5
+    translation_continuity_chars: int = 700
 
 
 @dataclass(frozen=True)
@@ -208,6 +217,7 @@ def load_settings() -> AppSettings:
         in {"1", "true", "yes", "y"},
         api_max_retries=int(os.getenv("API_MAX_RETRIES", "4")),
         api_retry_base_delay_seconds=float(os.getenv("API_RETRY_BASE_DELAY_SECONDS", "1.5")),
+        translation_continuity_chars=int(os.getenv("TRANSLATION_CONTINUITY_CHARS", "700")),
     )
 
 
@@ -287,15 +297,33 @@ def delete_gcs_uri(gcs_uri: str, settings: AppSettings) -> None:
     storage_client.bucket(settings.bucket_name).blob(blob_name).delete()
 
 
+def build_continuity_section(continuity_context: str) -> str:
+    continuity_context = (continuity_context or "").strip()
+    if not continuity_context:
+        return ""
+    return f"""
+Continuity context (the end of the PREVIOUS chunk's Vietnamese translation).
+Use it ONLY to stay consistent — do NOT re-translate, repeat, or output it.
+Match its terminology, proper-noun renderings, register/tone, and address style (xưng hô):
+<<<PREVIOUS_VIETNAMESE>>>
+{continuity_context}
+<<<END_PREVIOUS_VIETNAMESE>>>
+""".strip()
+
+
 def build_translation_prompt(
     style: str,
     source_type: str,
     source_label: str,
     chunk_index: int,
     total_chunks: int,
+    continuity_context: str = "",
 ) -> str:
     if style not in STYLE_GUIDES:
         raise ValueError(f"Translation Style không hợp lệ: {style}")
+
+    continuity_section = build_continuity_section(continuity_context)
+    continuity_block = f"\n\n{continuity_section}" if continuity_section else ""
 
     return f"""
 Translate this {source_type} ebook chunk into Vietnamese.
@@ -305,13 +333,15 @@ Chunk context:
 - Source label: {source_label}
 
 Translation style:
-{STYLE_GUIDES[style]["instruction"]}
+{STYLE_GUIDES[style]["instruction"]}{continuity_block}
 
 Rules:
 - Act as a professional linguist.
 - First understand and extract the source text, including headings and reading order.
 - Translate faithfully into Vietnamese using the selected style.
 - Preserve paragraph breaks, headings, lists, important names, numbers, and citations.
+- Keep terminology, proper-noun renderings, register/tone, and the Vietnamese address
+  style (xưng hô) consistent throughout, matching any continuity context above.
 - This is one chunk of a larger ebook; do not mention chunk boundaries.
 - Do not summarize unless the source itself summarizes.
 - Do not include explanations, notes, markdown fences, or commentary.
@@ -325,9 +355,10 @@ def build_text_translation_prompt(
     source_label: str,
     chunk_index: int,
     total_chunks: int,
+    continuity_context: str = "",
 ) -> str:
     return f"""
-{build_translation_prompt(style, "EPUB text", source_label, chunk_index, total_chunks)}
+{build_translation_prompt(style, "EPUB text", source_label, chunk_index, total_chunks, continuity_context)}
 
 Source text:
 <<<SOURCE_TEXT>>>
@@ -375,14 +406,7 @@ def _gemini_rest_request(settings: AppSettings, parts: list[dict], style: str, t
             }
         ],
         "systemInstruction": {
-            "parts": [
-                {
-                    "text": (
-                        "You are a professional linguist and Vietnamese localization "
-                        "editor. Your output must be publication-ready Vietnamese."
-                    )
-                }
-            ]
+            "parts": [{"text": TRANSLATION_SYSTEM_INSTRUCTION}]
         },
         "generationConfig": {
             "temperature": STYLE_GUIDES[style]["temperature"],
@@ -441,10 +465,7 @@ def generate_content_with_gcloud_rest(
 
 def gemini_generation_config(types, settings: AppSettings, style: str):
     return types.GenerateContentConfig(
-        system_instruction=(
-            "You are a professional linguist and Vietnamese localization "
-            "editor. Your output must be publication-ready Vietnamese."
-        ),
+        system_instruction=TRANSLATION_SYSTEM_INSTRUCTION,
         temperature=STYLE_GUIDES[style]["temperature"],
         max_output_tokens=settings.gemini_max_output_tokens,
         thinking_config=types.ThinkingConfig(thinking_budget=settings.gemini_thinking_budget),
@@ -458,10 +479,14 @@ def translate_pdf_from_gcs(
     source_label: str = "PDF",
     chunk_index: int = 1,
     total_chunks: int = 1,
+    continuity_context: str = "",
     progress_callback: Callable[[str], None] | None = None,
 ) -> str:
     from google.genai import types
 
+    prompt = build_translation_prompt(
+        style, "PDF", source_label, chunk_index, total_chunks, continuity_context
+    )
     client = make_gemini_client(settings)
     try:
         try:
@@ -470,7 +495,7 @@ def translate_pdf_from_gcs(
                     model=settings.gemini_model,
                     contents=[
                         types.Part.from_uri(file_uri=gcs_uri, mime_type="application/pdf"),
-                        build_translation_prompt(style, "PDF", source_label, chunk_index, total_chunks),
+                        prompt,
                     ],
                     config=gemini_generation_config(types, settings, style),
                 )
@@ -490,11 +515,7 @@ def translate_pdf_from_gcs(
                             "fileUri": gcs_uri,
                         }
                     },
-                    {
-                        "text": build_translation_prompt(
-                            style, "PDF", source_label, chunk_index, total_chunks
-                        )
-                    },
+                    {"text": prompt},
                 ],
                 progress_callback=progress_callback,
             )
@@ -515,6 +536,7 @@ def translate_text_chunk(
     source_label: str,
     chunk_index: int,
     total_chunks: int,
+    continuity_context: str = "",
     progress_callback: Callable[[str], None] | None = None,
 ) -> str:
     from google.genai import types
@@ -527,6 +549,7 @@ def translate_text_chunk(
             source_label=source_label,
             chunk_index=chunk_index,
             total_chunks=total_chunks,
+            continuity_context=continuity_context,
         )
         try:
             def attempt():
@@ -791,6 +814,7 @@ def translate_chunks(
 ) -> list[str]:
     total_chunks = len(chunks)
     translated_chunks: list[str] = []
+    continuity_context = ""
 
     for index, chunk in enumerate(chunks, start=1):
         cache_key = translation_cache_key(
@@ -800,12 +824,14 @@ def translate_chunks(
             settings=settings,
             chunk=chunk,
             chunk_index=index,
+            continuity_context=continuity_context,
         )
         cached_text = read_translation_cache(settings, cache_key)
         if cached_text is not None:
             if progress_callback:
                 progress_callback(f"Dùng cache {source_type} chunk {index}/{total_chunks}: {chunk.label}")
             translated_chunks.append(cached_text)
+            continuity_context = continuity_tail(cached_text, settings.translation_continuity_chars)
             continue
 
         if progress_callback:
@@ -821,6 +847,7 @@ def translate_chunks(
                     source_label=chunk.label,
                     chunk_index=index,
                     total_chunks=total_chunks,
+                    continuity_context=continuity_context,
                     progress_callback=progress_callback,
                 )
             finally:
@@ -837,12 +864,14 @@ def translate_chunks(
                 source_label=chunk.label,
                 chunk_index=index,
                 total_chunks=total_chunks,
+                continuity_context=continuity_context,
                 progress_callback=progress_callback,
             )
         else:
             raise ValueError("Translation chunk thiếu nội dung.")
 
         translated_text = translated_text.strip()
+        continuity_context = continuity_tail(translated_text, settings.translation_continuity_chars)
         write_translation_cache(
             settings=settings,
             cache_key=cache_key,
@@ -915,6 +944,26 @@ def process_ebook_translation(
     raise ValueError("Chỉ hỗ trợ file PDF hoặc EPUB.")
 
 
+def continuity_tail(text: str, max_chars: int) -> str:
+    """Tail of a translated chunk, used as tone/terminology context for the next chunk.
+
+    Trims to the last ``max_chars`` characters and, when possible, starts at a
+    paragraph/sentence boundary so the context does not begin mid-word.
+    ``max_chars <= 0`` disables continuity entirely (returns "").
+    """
+    if max_chars <= 0:
+        return ""
+    text = (text or "").strip()
+    if len(text) <= max_chars:
+        return text
+    tail = text[-max_chars:]
+    for separator in ("\n\n", "\n", ". ", "! ", "? "):
+        idx = tail.find(separator)
+        if 0 <= idx < len(tail) - len(separator):
+            return tail[idx + len(separator):].strip()
+    return tail.strip()
+
+
 def byte_len(text: str) -> int:
     return len(text.encode("utf-8"))
 
@@ -942,6 +991,7 @@ def translation_cache_key(
     settings: AppSettings,
     chunk: TranslationChunk,
     chunk_index: int,
+    continuity_context: str = "",
 ) -> str:
     payload = {
         "file_hash": file_hash,
@@ -951,6 +1001,7 @@ def translation_cache_key(
         "chunk_index": chunk_index,
         "chunk_label": chunk.label,
         "chunk_hash": chunk_content_hash(chunk),
+        "continuity_hash": sha256_text(continuity_context),
     }
     return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
@@ -1393,6 +1444,10 @@ def is_user_project_denied_error(exc: Exception) -> bool:
     return "USER_PROJECT_DENIED" in message or "serviceusage.services.use" in message
 
 
+def is_tts_sentence_too_long_error(exc: Exception) -> bool:
+    return "sentences that are too long" in str(exc)
+
+
 _RETRYABLE_HTTP_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 _RETRYABLE_EXCEPTION_NAMES = {
     "ResourceExhausted",
@@ -1628,36 +1683,48 @@ def synthesize_audiobook_mp3(
     selected_voice = VOICE_OPTIONS[voice_label]
     audio_parts: list[bytes | None] = [None] * len(chunks)
 
+    def synthesize_one(text: str) -> bytes:
+        if settings.tts_use_rest:
+            return synthesize_with_gcloud_rest(
+                chunks=[text],
+                selected_voice=selected_voice,
+                speaking_rate=speaking_rate,
+                settings=settings,
+            )
+        try:
+            return synthesize_with_google_client(
+                chunks=[text],
+                selected_voice=selected_voice,
+                speaking_rate=speaking_rate,
+                settings=settings,
+            )
+        except Exception as exc:
+            if not is_user_project_denied_error(exc):
+                raise
+            return synthesize_with_gcloud_rest(
+                chunks=[text],
+                selected_voice=selected_voice,
+                speaking_rate=speaking_rate,
+                settings=settings,
+            )
+
     def synthesize_chunk(index: int, chunk: str) -> tuple[int, bytes, bool]:
         cache_key = tts_cache_key(chunk, selected_voice, speaking_rate)
         cached_audio = read_tts_cache(settings, cache_key)
         if cached_audio is not None:
             return index, strip_id3v2_tag(cached_audio), True
 
-        if settings.tts_use_rest:
-            audio_part = synthesize_with_gcloud_rest(
-                chunks=[chunk],
-                selected_voice=selected_voice,
-                speaking_rate=speaking_rate,
-                settings=settings,
-            )
-        else:
-            try:
-                audio_part = synthesize_with_google_client(
-                    chunks=[chunk],
-                    selected_voice=selected_voice,
-                    speaking_rate=speaking_rate,
-                    settings=settings,
-                )
-            except Exception as exc:
-                if not is_user_project_denied_error(exc):
-                    raise
-                audio_part = synthesize_with_gcloud_rest(
-                    chunks=[chunk],
-                    selected_voice=selected_voice,
-                    speaking_rate=speaking_rate,
-                    settings=settings,
-                )
+        try:
+            audio_part = synthesize_one(chunk)
+        except RuntimeError as exc:
+            if not is_tts_sentence_too_long_error(exc):
+                raise
+            # Chirp3-HD voices sometimes misread abbreviation-heavy text
+            # (bibliography/reference lists full of "K.", "pp.", etc.) as one
+            # unterminated run-on sentence. Re-split much finer so each
+            # request only ever holds a tiny amount of text and retry.
+            sub_pieces = split_text_for_tts(chunk, max_bytes=200, max_sentence_bytes=200)
+            audio_part = b"".join(synthesize_one(piece) for piece in sub_pieces)
 
         audio_part = strip_id3v2_tag(audio_part)
         write_tts_cache(settings, cache_key, audio_part)

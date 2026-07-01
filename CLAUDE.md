@@ -38,7 +38,8 @@ PDF/EPUB → split_*_for_translation (chunk theo byte/trang)
 ## Quy ước & điều cần biết (non-obvious)
 
 - **Chunk cắt theo BYTE UTF-8, không theo ký tự** — bắt buộc vì tiếng Việt có dấu (`byte_len`). Đừng đổi sang `len()`.
-- **Cache là atomic**: ghi `.tmp` rồi `.replace()`. Key = SHA256 của (file_hash + style + model + chunk) cho dịch, (text + voice + rate) cho TTS. Nếu đổi prompt/logic dịch mà muốn cache mới, phải đổi yếu tố nằm trong key.
+- **Cache là atomic**: ghi `.tmp` rồi `.replace()`. Key = SHA256 của (file_hash + style + model + chunk + continuity_hash) cho dịch, (text + voice + rate) cho TTS. Nếu đổi prompt/logic dịch mà muốn cache mới, phải đổi yếu tố nằm trong key.
+- **Nhất quán xuyên chunk**: `translate_chunks` chạy tuần tự và luồn `continuity_context` (đuôi bản dịch chunk trước qua `continuity_tail`, dài `TRANSLATION_CONTINUITY_CHARS`) vào prompt chunk sau để giữ tone/thuật ngữ/xưng hô. Continuity nằm trong cache key nên đổi chunk trước sẽ dịch lại chunk sau — giữ đúng khi sửa. `TRANSLATION_SYSTEM_INSTRUCTION` là system prompt dùng chung cho cả SDK lẫn REST.
 - **Hai đường gọi API**: SDK `google-genai`/`google-cloud-texttospeech` là chính; tự fallback sang REST + `gcloud auth print-access-token` khi gặp `IAM_PERMISSION_DENIED` / `USER_PROJECT_DENIED`. Khi sửa logic gọi API, sửa cả hai nhánh cho khớp.
 - **`GEMINI_THINKING_BUDGET=0`** là cố ý (tốc độ, tránh timeout chunk dài).
 - **TTS chạy `ThreadPoolExecutor`** (`TTS_MAX_WORKERS`), ghép `audio_parts` đúng thứ tự index — giữ nguyên thứ tự khi sửa.
