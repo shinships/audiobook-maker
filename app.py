@@ -16,6 +16,7 @@ from ebook_maker import (
     STYLE_GUIDES,
     TTS_SPEED_OPTIONS,
     VOICE_OPTIONS,
+    generate_insights_document,
     load_settings,
     missing_settings,
     output_stem,
@@ -77,11 +78,15 @@ with left:
         options=list(TTS_SPEED_OPTIONS.keys()),
         index=list(TTS_SPEED_OPTIONS.keys()).index(DEFAULT_TTS_SPEED_LABEL),
     )
+    make_full_audiobook = st.checkbox("Audiobook đầy đủ", value=True)
+    make_insights = st.checkbox("Tạo Key Insights & Tóm tắt", value=False)
     run_button = st.button(
-        "Dịch và tạo audiobook",
+        "Bắt đầu xử lý",
         type="primary",
         use_container_width=True,
-        disabled=uploaded_file is None or bool(missing),
+        disabled=uploaded_file is None
+        or bool(missing)
+        or not (make_full_audiobook or make_insights),
     )
 
 with right:
@@ -104,18 +109,47 @@ if run_button and uploaded_file is not None:
                 progress_callback=st.write,
             )
 
-            st.write("Đang tạo audiobook bằng Google Cloud TTS")
-            audio_bytes, chunk_count = synthesize_audiobook_mp3(
-                text=translation_result.translated_text,
-                voice_label=voice_selection,
-                speaking_rate=TTS_SPEED_OPTIONS[tts_speed_label],
-                settings=settings,
-                progress_callback=st.write,
-            )
+            if make_full_audiobook:
+                st.write("Đang tạo audiobook bằng Google Cloud TTS")
+                audio_bytes, chunk_count = synthesize_audiobook_mp3(
+                    text=translation_result.translated_text,
+                    voice_label=voice_selection,
+                    speaking_rate=TTS_SPEED_OPTIONS[tts_speed_label],
+                    settings=settings,
+                    progress_callback=st.write,
+                )
+                st.session_state.audio_bytes = audio_bytes
+                st.session_state.tts_chunk_count = chunk_count
+            else:
+                st.session_state.pop("audio_bytes", None)
+                st.session_state.pop("tts_chunk_count", None)
+
+            if make_insights:
+                st.write("Đang tạo Key Insights & Tóm tắt")
+                insights_text = generate_insights_document(
+                    translated_text=translation_result.translated_text,
+                    style=translation_style,
+                    settings=settings,
+                    source_label=uploaded_file.name,
+                    progress_callback=st.write,
+                )
+                st.write("Đang tạo MP3 cho Key Insights & Tóm tắt")
+                insights_audio_bytes, insights_chunk_count = synthesize_audiobook_mp3(
+                    text=insights_text,
+                    voice_label=voice_selection,
+                    speaking_rate=TTS_SPEED_OPTIONS[tts_speed_label],
+                    settings=settings,
+                    progress_callback=st.write,
+                )
+                st.session_state.insights_text = insights_text
+                st.session_state.insights_audio_bytes = insights_audio_bytes
+                st.session_state.insights_tts_chunk_count = insights_chunk_count
+            else:
+                st.session_state.pop("insights_text", None)
+                st.session_state.pop("insights_audio_bytes", None)
+                st.session_state.pop("insights_tts_chunk_count", None)
 
             st.session_state.translation = translation_result.translated_text
-            st.session_state.audio_bytes = audio_bytes
-            st.session_state.tts_chunk_count = chunk_count
             st.session_state.translation_chunk_count = translation_result.chunk_count
             st.session_state.source_type = translation_result.source_type
             st.session_state.output_stem = stem
@@ -148,22 +182,60 @@ if "translation" in st.session_state:
 
     with audio_col:
         st.subheader("Audiobook")
-        st.audio(st.session_state.audio_bytes, format="audio/mp3")
-        source_type = st.session_state.get("source_type", "PDF")
-        translation_chunk_count = st.session_state.get("translation_chunk_count", 1)
-        tts_chunk_count = st.session_state.get("tts_chunk_count", st.session_state.get("chunk_count", 0))
-        st.caption(
-            f"{st.session_state.translation_style} · "
-            f"{source_type} · "
-            f"{st.session_state.voice_selection} · "
-            f"{st.session_state.tts_speed_label} · "
-            f"{translation_chunk_count} chunk dịch · "
-            f"{tts_chunk_count} đoạn TTS"
+        if "audio_bytes" in st.session_state:
+            st.audio(st.session_state.audio_bytes, format="audio/mp3")
+            source_type = st.session_state.get("source_type", "PDF")
+            translation_chunk_count = st.session_state.get("translation_chunk_count", 1)
+            tts_chunk_count = st.session_state.get("tts_chunk_count", st.session_state.get("chunk_count", 0))
+            st.caption(
+                f"{st.session_state.translation_style} · "
+                f"{source_type} · "
+                f"{st.session_state.voice_selection} · "
+                f"{st.session_state.tts_speed_label} · "
+                f"{translation_chunk_count} chunk dịch · "
+                f"{tts_chunk_count} đoạn TTS"
+            )
+            st.download_button(
+                "Tải MP3",
+                data=st.session_state.audio_bytes,
+                file_name=f"{st.session_state.output_stem}.vi.mp3",
+                mime="audio/mpeg",
+                use_container_width=True,
+            )
+        else:
+            st.caption("Chưa tạo audiobook đầy đủ cho lần chạy này.")
+
+if "insights_text" in st.session_state:
+    st.divider()
+    st.subheader("Key Insights & Tóm tắt")
+    insights_text_col, insights_audio_col = st.columns([1.12, 0.88], gap="large")
+
+    with insights_text_col:
+        st.text_area(
+            "Insights preview",
+            value=st.session_state.insights_text,
+            height=320,
+            label_visibility="collapsed",
         )
         st.download_button(
-            "Tải MP3",
-            data=st.session_state.audio_bytes,
-            file_name=f"{st.session_state.output_stem}.vi.mp3",
+            "Tải TXT Insights",
+            data=st.session_state.insights_text.encode("utf-8"),
+            file_name=f"{st.session_state.output_stem}.insights.vi.txt",
+            mime="text/plain",
+            use_container_width=True,
+        )
+
+    with insights_audio_col:
+        st.audio(st.session_state.insights_audio_bytes, format="audio/mp3")
+        st.caption(
+            f"{st.session_state.voice_selection} · "
+            f"{st.session_state.tts_speed_label} · "
+            f"{st.session_state.insights_tts_chunk_count} đoạn TTS"
+        )
+        st.download_button(
+            "Tải MP3 Insights",
+            data=st.session_state.insights_audio_bytes,
+            file_name=f"{st.session_state.output_stem}.insights.vi.mp3",
             mime="audio/mpeg",
             use_container_width=True,
         )

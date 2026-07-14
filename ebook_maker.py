@@ -132,6 +132,9 @@ class AppSettings:
     keep_uploaded_pdfs: bool = False
     api_max_retries: int = 4
     api_retry_base_delay_seconds: float = 1.5
+    insights_cache_dir: str = "outputs/cache/insights_docs"
+    enable_insights_cache: bool = True
+    insights_max_input_bytes: int = 1_500_000
 
 
 @dataclass(frozen=True)
@@ -208,6 +211,10 @@ def load_settings() -> AppSettings:
         in {"1", "true", "yes", "y"},
         api_max_retries=int(os.getenv("API_MAX_RETRIES", "4")),
         api_retry_base_delay_seconds=float(os.getenv("API_RETRY_BASE_DELAY_SECONDS", "1.5")),
+        insights_cache_dir=os.getenv("INSIGHTS_CACHE_DIR", "outputs/cache/insights_docs").strip(),
+        enable_insights_cache=os.getenv("ENABLE_INSIGHTS_CACHE", "true").strip().lower()
+        in {"1", "true", "yes", "y"},
+        insights_max_input_bytes=int(os.getenv("INSIGHTS_MAX_INPUT_BYTES", "1500000")),
     )
 
 
@@ -333,6 +340,100 @@ Source text:
 <<<SOURCE_TEXT>>>
 {text}
 <<<END_SOURCE_TEXT>>>
+""".strip()
+
+
+# Bump phiên bản này mỗi khi đổi bất kỳ prompt insights nào bên dưới — nó nằm trong
+# insights_cache_key nên bump là cách duy nhất để vô hiệu cache cũ.
+INSIGHTS_PROMPT_VERSION = "insights-v1"
+INSIGHTS_SUMMARY_HEADING = "TÓM TẮT SÁCH"
+INSIGHTS_KEY_POINTS_HEADING = "NHỮNG Ý CHÍNH"
+
+_INSIGHTS_OUTPUT_SPEC = f"""
+Required output structure (plain text, exactly these two section headings):
+
+{INSIGHTS_SUMMARY_HEADING}
+<4-8 đoạn văn tóm tắt trung thực toàn bộ cuốn sách: chủ đề, lập luận chính, kết luận của tác giả>
+
+{INSIGHTS_KEY_POINTS_HEADING}
+Ý chính 1. <một ý chính, 2-4 câu hoàn chỉnh>
+Ý chính 2. <ý chính tiếp theo>
+<8-15 ý chính, mỗi ý bắt đầu bằng "Ý chính N." trên một dòng mới>
+
+Rules:
+- Write ONLY in Vietnamese.
+- Plain text for text-to-speech: NO markdown symbols (#, *, -, _, |), no bullet characters, no tables, no URLs; write numbers and abbreviations so they read aloud naturally.
+- Use complete sentences ending with periods.
+- Do not invent content not present in the book; keep author names, terms, and numbers accurate.
+- No preamble, no commentary, no closing note. Output starts with "{INSIGHTS_SUMMARY_HEADING}".
+""".strip()
+
+
+def build_insights_prompt(translated_text: str, style: str, source_label: str) -> str:
+    if style not in STYLE_GUIDES:
+        raise ValueError(f"Translation Style không hợp lệ: {style}")
+
+    return f"""
+Read the full Vietnamese book text below and produce ONE Vietnamese document containing a book summary and the key insights.
+
+Source label: {source_label}
+
+Writing style:
+{STYLE_GUIDES[style]["instruction"]}
+
+{_INSIGHTS_OUTPUT_SPEC}
+
+Book text:
+<<<BOOK_TEXT>>>
+{translated_text}
+<<<END_BOOK_TEXT>>>
+""".strip()
+
+
+def build_insights_notes_prompt(text: str, style: str, part_index: int, total_parts: int) -> str:
+    if style not in STYLE_GUIDES:
+        raise ValueError(f"Translation Style không hợp lệ: {style}")
+
+    return f"""
+This is part {part_index}/{total_parts} of a Vietnamese book. Write concise Vietnamese notes capturing this part's main arguments, key facts, and conclusions, so the notes can later be merged into a book summary and key insights.
+
+Writing style:
+{STYLE_GUIDES[style]["instruction"]}
+
+Rules:
+- Write ONLY in Vietnamese, plain text, complete sentences.
+- No markdown symbols, no preamble, no commentary.
+- Do not invent content not present in the text.
+
+Book part:
+<<<BOOK_TEXT>>>
+{text}
+<<<END_BOOK_TEXT>>>
+""".strip()
+
+
+def build_insights_reduce_prompt(partial_notes: list[str], style: str, source_label: str) -> str:
+    if style not in STYLE_GUIDES:
+        raise ValueError(f"Translation Style không hợp lệ: {style}")
+
+    joined_notes = "\n\n".join(
+        f"Ghi chú phần {index}/{len(partial_notes)}:\n{notes}"
+        for index, notes in enumerate(partial_notes, start=1)
+    )
+    return f"""
+Below are Vietnamese notes covering consecutive parts of one book. Merge them into ONE Vietnamese document containing a book summary and the key insights for the whole book.
+
+Source label: {source_label}
+
+Writing style:
+{STYLE_GUIDES[style]["instruction"]}
+
+{_INSIGHTS_OUTPUT_SPEC}
+
+Notes:
+<<<BOOK_NOTES>>>
+{joined_notes}
+<<<END_BOOK_NOTES>>>
 """.strip()
 
 
@@ -508,26 +609,17 @@ def translate_pdf_from_gcs(
     return translated_text
 
 
-def translate_text_chunk(
-    text: str,
+def generate_text_with_gemini(
+    prompt: str,
     style: str,
     settings: AppSettings,
-    source_label: str,
-    chunk_index: int,
-    total_chunks: int,
+    label: str,
     progress_callback: Callable[[str], None] | None = None,
 ) -> str:
     from google.genai import types
 
     client = make_gemini_client(settings)
     try:
-        prompt = build_text_translation_prompt(
-            text=text,
-            style=style,
-            source_label=source_label,
-            chunk_index=chunk_index,
-            total_chunks=total_chunks,
-        )
         try:
             def attempt():
                 return client.models.generate_content(
@@ -536,12 +628,12 @@ def translate_text_chunk(
                     config=gemini_generation_config(types, settings, style),
                 )
 
-            response = call_with_retry(attempt, settings, label="Gemini EPUB", progress_callback=progress_callback)
-            translated_text = (getattr(response, "text", "") or "").strip()
+            response = call_with_retry(attempt, settings, label=label, progress_callback=progress_callback)
+            generated_text = (getattr(response, "text", "") or "").strip()
         except Exception as exc:
             if not is_aiplatform_predict_denied_error(exc):
                 raise
-            translated_text = generate_content_with_gcloud_rest(
+            generated_text = generate_content_with_gcloud_rest(
                 settings=settings,
                 style=style,
                 parts=[{"text": prompt}],
@@ -552,9 +644,110 @@ def translate_text_chunk(
         if close:
             close()
 
+    return generated_text.strip()
+
+
+def translate_text_chunk(
+    text: str,
+    style: str,
+    settings: AppSettings,
+    source_label: str,
+    chunk_index: int,
+    total_chunks: int,
+    progress_callback: Callable[[str], None] | None = None,
+) -> str:
+    prompt = build_text_translation_prompt(
+        text=text,
+        style=style,
+        source_label=source_label,
+        chunk_index=chunk_index,
+        total_chunks=total_chunks,
+    )
+    translated_text = generate_text_with_gemini(
+        prompt=prompt,
+        style=style,
+        settings=settings,
+        label="Gemini EPUB",
+        progress_callback=progress_callback,
+    )
+
     if not translated_text:
         raise RuntimeError("Gemini không trả về bản dịch cho một chunk EPUB.")
     return translated_text
+
+
+def generate_insights_document(
+    translated_text: str,
+    style: str,
+    settings: AppSettings,
+    source_label: str,
+    progress_callback: Callable[[str], None] | None = None,
+) -> str:
+    if style not in STYLE_GUIDES:
+        raise ValueError(f"Translation Style không hợp lệ: {style}")
+
+    cache_key = insights_cache_key(translated_text, style, settings)
+    cached_text = read_insights_cache(settings, cache_key)
+    if cached_text is not None:
+        if progress_callback:
+            progress_callback("Dùng cache Key Insights & Tóm tắt")
+        return cached_text
+
+    if byte_len(translated_text) <= settings.insights_max_input_bytes:
+        mode = "single"
+        part_count = 1
+        insights_text = generate_text_with_gemini(
+            prompt=build_insights_prompt(translated_text, style, source_label),
+            style=style,
+            settings=settings,
+            label="Gemini Insights",
+            progress_callback=progress_callback,
+        )
+    else:
+        pieces = split_text_for_translation(translated_text, settings.insights_max_input_bytes)
+        mode = "map_reduce"
+        part_count = len(pieces)
+        partial_notes = []
+        for index, piece in enumerate(pieces, start=1):
+            if progress_callback:
+                progress_callback(f"Đang tóm tắt phần {index}/{len(pieces)}")
+            partial_notes.append(
+                generate_text_with_gemini(
+                    prompt=build_insights_notes_prompt(piece, style, index, len(pieces)),
+                    style=style,
+                    settings=settings,
+                    label=f"Gemini Insights {index}/{len(pieces)}",
+                    progress_callback=progress_callback,
+                )
+            )
+        if progress_callback:
+            progress_callback("Đang gộp ghi chú thành Key Insights & Tóm tắt")
+        insights_text = generate_text_with_gemini(
+            prompt=build_insights_reduce_prompt(partial_notes, style, source_label),
+            style=style,
+            settings=settings,
+            label="Gemini Insights tổng hợp",
+            progress_callback=progress_callback,
+        )
+
+    insights_text = insights_text.strip()
+    if not insights_text:
+        raise RuntimeError("Gemini không trả về Key Insights & Tóm tắt.")
+
+    write_insights_cache(
+        settings,
+        cache_key,
+        insights_text,
+        metadata={
+            "style": style,
+            "model": settings.gemini_model,
+            "prompt_version": INSIGHTS_PROMPT_VERSION,
+            "text_hash": sha256_text(translated_text),
+            "mode": mode,
+            "part_count": part_count,
+        },
+    )
+    return insights_text
 
 
 def process_pdf_translation(
@@ -991,6 +1184,60 @@ def write_translation_cache(
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "translated_text": translated_text,
+        "metadata": metadata,
+    }
+    temp_path = cache_path.with_suffix(".tmp")
+    temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp_path.replace(cache_path)
+
+
+def insights_cache_key(translated_text: str, style: str, settings: AppSettings) -> str:
+    payload = {
+        "text_hash": sha256_text(translated_text),
+        "style": style,
+        "model": settings.gemini_model,
+        "prompt_version": INSIGHTS_PROMPT_VERSION,
+        "max_input_bytes": settings.insights_max_input_bytes,
+    }
+    return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+def insights_cache_path(settings: AppSettings, cache_key: str) -> Path:
+    return Path(settings.insights_cache_dir) / f"{cache_key}.json"
+
+
+def read_insights_cache(settings: AppSettings, cache_key: str) -> str | None:
+    if not settings.enable_insights_cache:
+        return None
+
+    cache_path = insights_cache_path(settings, cache_key)
+    if not cache_path.exists():
+        return None
+
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    insights_text = data.get("insights_text")
+    if isinstance(insights_text, str) and insights_text.strip():
+        return insights_text.strip()
+    return None
+
+
+def write_insights_cache(
+    settings: AppSettings,
+    cache_key: str,
+    insights_text: str,
+    metadata: dict,
+) -> None:
+    if not settings.enable_insights_cache:
+        return
+
+    cache_path = insights_cache_path(settings, cache_key)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "insights_text": insights_text,
         "metadata": metadata,
     }
     temp_path = cache_path.with_suffix(".tmp")
