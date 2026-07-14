@@ -1947,38 +1947,76 @@ def _gcloud_tts_request(
         return response.read()
 
 
+_TTS_RESPLIT_MAX_DEPTH = 4
+
+
+def _resplit_oversized_tts_chunk(chunk: str) -> list[str]:
+    # Google Cloud TTS (đặc biệt giọng Chirp3-HD) có thể từ chối một request với lỗi
+    # "sentences that are too long" ngay cả khi tổng byte nằm dưới tts_chunk_byte_limit
+    # — bộ tách câu nội bộ của Google không nhận diện đúng ranh giới khi nhiều "câu"
+    # ngắn kiểu tiêu đề (vd "TÓM TẮT CHƯƠNG.", "Ý chính 1.") bị nối liền trong một
+    # request. Khi gặp lỗi này, tách nhỏ lại theo đoạn ("\n\n") rồi gửi từng đoạn riêng.
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", chunk) if p.strip()]
+    if len(paragraphs) > 1:
+        return paragraphs
+    half_bytes = max(1, byte_len(chunk) // 2)
+    pieces = list(_split_oversized_piece(chunk, max_bytes=half_bytes, add_sentence_endings=False))
+    return pieces if len(pieces) > 1 else [chunk]
+
+
+def is_tts_sentence_too_long_message(message: str) -> bool:
+    return "too long" in message.lower()
+
+
 def synthesize_with_gcloud_rest(
     chunks: list[str],
     selected_voice: VoiceOption,
     speaking_rate: float,
     settings: AppSettings,
 ) -> bytes:
-    audio_parts: list[bytes] = []
+    return b"".join(
+        _synthesize_rest_piece_with_resplit(chunk, selected_voice, speaking_rate, settings)
+        for chunk in chunks
+    )
 
-    for chunk in chunks:
-        def attempt() -> bytes:
-            token = gcloud_access_token()
-            try:
-                return _gcloud_tts_request(chunk, selected_voice, speaking_rate, settings, token)
-            except urllib.error.HTTPError as exc:
-                if exc.code != 401:
-                    raise
-                token = gcloud_access_token(force_refresh=True)
-                return _gcloud_tts_request(chunk, selected_voice, speaking_rate, settings, token)
 
-        # Không truyền progress_callback: hàm này chạy trong worker thread của
-        # ThreadPoolExecutor (xem synthesize_audiobook_mp3), và gọi Streamlit
-        # (st.write) từ thread nền không an toàn.
+def _synthesize_rest_piece_with_resplit(
+    chunk: str,
+    selected_voice: VoiceOption,
+    speaking_rate: float,
+    settings: AppSettings,
+    depth: int = 0,
+) -> bytes:
+    def attempt() -> bytes:
+        token = gcloud_access_token()
         try:
-            response_body = call_with_retry(attempt, settings, label="Google Cloud TTS")
+            return _gcloud_tts_request(chunk, selected_voice, speaking_rate, settings, token)
         except urllib.error.HTTPError as exc:
-            error_body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Google Cloud TTS REST lỗi {exc.code}: {error_body}") from exc
+            if exc.code != 401:
+                raise
+            token = gcloud_access_token(force_refresh=True)
+            return _gcloud_tts_request(chunk, selected_voice, speaking_rate, settings, token)
 
-        data = json.loads(response_body.decode("utf-8"))
-        audio_parts.append(base64.b64decode(data["audioContent"]))
+    # Không truyền progress_callback: hàm này chạy trong worker thread của
+    # ThreadPoolExecutor (xem synthesize_audiobook_mp3), và gọi Streamlit
+    # (st.write) từ thread nền không an toàn.
+    try:
+        response_body = call_with_retry(attempt, settings, label="Google Cloud TTS")
+    except urllib.error.HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 400 and is_tts_sentence_too_long_message(error_body) and depth < _TTS_RESPLIT_MAX_DEPTH:
+            pieces = _resplit_oversized_tts_chunk(chunk)
+            if len(pieces) > 1:
+                return b"".join(
+                    _synthesize_rest_piece_with_resplit(
+                        piece, selected_voice, speaking_rate, settings, depth + 1
+                    )
+                    for piece in pieces
+                )
+        raise RuntimeError(f"Google Cloud TTS REST lỗi {exc.code}: {error_body}") from exc
 
-    return b"".join(audio_parts)
+    data = json.loads(response_body.decode("utf-8"))
+    return base64.b64decode(data["audioContent"])
 
 
 def synthesize_with_google_client(
@@ -2002,20 +2040,44 @@ def synthesize_with_google_client(
         speaking_rate=speaking_rate,
     )
 
-    audio_parts: list[bytes] = []
-    for chunk in chunks:
-        def attempt():
-            return client.synthesize_speech(
-                input=texttospeech.SynthesisInput(text=chunk),
-                voice=voice,
-                audio_config=audio_config,
-            )
+    return b"".join(
+        _synthesize_sdk_piece_with_resplit(client, voice, audio_config, chunk, settings)
+        for chunk in chunks
+    )
 
-        # Không truyền progress_callback ở đây, cùng lý do như synthesize_with_gcloud_rest.
+
+def _synthesize_sdk_piece_with_resplit(
+    client,
+    voice,
+    audio_config,
+    chunk: str,
+    settings: AppSettings,
+    depth: int = 0,
+) -> bytes:
+    from google.cloud import texttospeech
+
+    def attempt():
+        return client.synthesize_speech(
+            input=texttospeech.SynthesisInput(text=chunk),
+            voice=voice,
+            audio_config=audio_config,
+        )
+
+    # Không truyền progress_callback ở đây, cùng lý do như synthesize_with_gcloud_rest.
+    try:
         response = call_with_retry(attempt, settings, label="Google Cloud TTS SDK")
-        audio_parts.append(response.audio_content)
-
-    return b"".join(audio_parts)
+    except Exception as exc:
+        if is_tts_sentence_too_long_message(str(exc)) and depth < _TTS_RESPLIT_MAX_DEPTH:
+            pieces = _resplit_oversized_tts_chunk(chunk)
+            if len(pieces) > 1:
+                return b"".join(
+                    _synthesize_sdk_piece_with_resplit(
+                        client, voice, audio_config, piece, settings, depth + 1
+                    )
+                    for piece in pieces
+                )
+        raise
+    return response.audio_content
 
 
 def strip_id3v2_tag(audio_bytes: bytes) -> bytes:

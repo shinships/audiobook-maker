@@ -1,3 +1,6 @@
+import base64
+import io
+import json
 import urllib.error
 
 from ebook_maker import (
@@ -19,6 +22,7 @@ from ebook_maker import (
     split_translated_text_by_topics,
     split_text_for_tts,
     split_text_for_translation,
+    synthesize_with_gcloud_rest,
     translate_chunks,
     translation_cache_key,
     TranslationChunk,
@@ -28,6 +32,7 @@ from ebook_maker import (
     tts_cache_key,
     write_tts_cache,
 )
+from ebook_maker import _resplit_oversized_tts_chunk
 
 
 def test_split_text_for_tts_keeps_chunks_under_limit():
@@ -309,6 +314,75 @@ def test_call_with_retry_does_not_retry_non_retryable_error(monkeypatch):
         pass
 
     assert calls["count"] == 1
+
+
+def test_resplit_oversized_tts_chunk_prefers_paragraph_boundaries():
+    chunk = "Đoạn một ngắn.\n\nĐoạn hai cũng ngắn.\n\nĐoạn ba."
+
+    pieces = _resplit_oversized_tts_chunk(chunk)
+
+    assert pieces == ["Đoạn một ngắn.", "Đoạn hai cũng ngắn.", "Đoạn ba."]
+
+
+def test_resplit_oversized_tts_chunk_halves_single_block():
+    chunk = "Một câu tiếng Việt khá dài không có xuống dòng ở giữa để chia đoạn được."
+
+    pieces = _resplit_oversized_tts_chunk(chunk)
+
+    assert len(pieces) > 1
+    assert all(piece.strip() for piece in pieces)
+    assert " ".join(pieces) == chunk
+
+
+def _make_http_error_400(message: str) -> urllib.error.HTTPError:
+    body = json.dumps({"error": {"code": 400, "message": message, "status": "INVALID_ARGUMENT"}}).encode("utf-8")
+    return urllib.error.HTTPError(url="http://x", code=400, msg="Bad Request", hdrs=None, fp=io.BytesIO(body))
+
+
+def test_synthesize_with_gcloud_rest_resplits_on_sentence_too_long(monkeypatch):
+    settings = AppSettings(project_id="test", location="global", bucket_name="bucket")
+    voice = VOICE_OPTIONS["Nam trẻ trung, rõ ràng"]
+    chunk = "Tiêu đề.\n\nMột câu bình thường ở đây."
+
+    monkeypatch.setattr("ebook_maker.gcloud_access_token", lambda force_refresh=False: "token")
+
+    calls = []
+
+    def fake_request(chunk_text, selected_voice, speaking_rate, settings, token):
+        calls.append(chunk_text)
+        if chunk_text == chunk:
+            raise _make_http_error_400(
+                'This request contains sentences that are too long. Sentence starting with: "X" is too long.'
+            )
+        audio = f"audio-for-{chunk_text}".encode("utf-8")
+        return json.dumps({"audioContent": base64.b64encode(audio).decode("ascii")}).encode("utf-8")
+
+    monkeypatch.setattr("ebook_maker._gcloud_tts_request", fake_request)
+
+    result = synthesize_with_gcloud_rest([chunk], voice, 1.1, settings)
+
+    assert calls[0] == chunk
+    assert calls[1:] == ["Tiêu đề.", "Một câu bình thường ở đây."]
+    expected = "audio-for-Tiêu đề.".encode("utf-8") + "audio-for-Một câu bình thường ở đây.".encode("utf-8")
+    assert result == expected
+
+
+def test_synthesize_with_gcloud_rest_reraises_non_too_long_400(monkeypatch):
+    settings = AppSettings(project_id="test", location="global", bucket_name="bucket")
+    voice = VOICE_OPTIONS["Nam trẻ trung, rõ ràng"]
+
+    monkeypatch.setattr("ebook_maker.gcloud_access_token", lambda force_refresh=False: "token")
+
+    def fake_request(chunk_text, selected_voice, speaking_rate, settings, token):
+        raise _make_http_error_400("Invalid voice name.")
+
+    monkeypatch.setattr("ebook_maker._gcloud_tts_request", fake_request)
+
+    try:
+        synthesize_with_gcloud_rest(["Xin chào"], voice, 1.1, settings)
+        assert False, "expected RuntimeError to propagate"
+    except RuntimeError as exc:
+        assert "Invalid voice name" in str(exc)
 
 
 def test_tts_cache_roundtrip(tmp_path):
