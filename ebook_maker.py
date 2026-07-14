@@ -15,6 +15,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from io import BytesIO
@@ -150,6 +151,13 @@ class TranslationResult:
     translated_text: str
     source_type: str
     chunk_count: int
+
+
+@dataclass(frozen=True)
+class ChapterInsight:
+    title: str
+    slug: str
+    text: str
 
 
 @dataclass(frozen=True)
@@ -343,9 +351,10 @@ Source text:
 """.strip()
 
 
-# Bump phiên bản này mỗi khi đổi bất kỳ prompt insights nào bên dưới — nó nằm trong
-# insights_cache_key nên bump là cách duy nhất để vô hiệu cache cũ.
+# Bump các phiên bản này mỗi khi đổi prompt tương ứng bên dưới — chúng nằm trong
+# cache key nên bump là cách duy nhất để vô hiệu cache cũ.
 INSIGHTS_PROMPT_VERSION = "insights-v1"
+CHAPTER_INSIGHTS_PROMPT_VERSION = "chapter-insights-v1"
 INSIGHTS_SUMMARY_HEADING = "TÓM TẮT SÁCH"
 INSIGHTS_KEY_POINTS_HEADING = "NHỮNG Ý CHÍNH"
 
@@ -435,6 +444,98 @@ Notes:
 {joined_notes}
 <<<END_BOOK_NOTES>>>
 """.strip()
+
+
+_CHAPTER_INSIGHTS_OUTPUT_SPEC = """
+Required output structure: for EACH chapter, output exactly this block (plain text):
+
+<<<CHAPTER: tên chương bằng tiếng Việt>>>
+TÓM TẮT CHƯƠNG
+<2-4 đoạn văn tóm tắt trung thực nội dung chương>
+
+NHỮNG Ý CHÍNH
+Ý chính 1. <một ý chính, 2-4 câu hoàn chỉnh>
+<3-7 ý chính, mỗi ý bắt đầu bằng "Ý chính N." trên một dòng mới>
+
+Rules:
+- The marker line <<<CHAPTER: ...>>> must appear exactly once per chapter, on its own line, keeping the ASCII word CHAPTER unchanged.
+- Identify chapters from the book's own headings. If the text has no clear chapters, divide it into 5-10 logical sections with short descriptive Vietnamese names.
+- Write ONLY in Vietnamese (except the CHAPTER marker keyword).
+- Plain text for text-to-speech: NO markdown symbols (#, *, -, _, |), no bullet characters, no tables, no URLs; write numbers and abbreviations so they read aloud naturally.
+- Use complete sentences ending with periods.
+- Do not invent content not present in the book; keep author names, terms, and numbers accurate.
+- No preamble, no commentary, no closing note. Output starts with the first <<<CHAPTER: ...>>> line.
+""".strip()
+
+
+def build_chapter_insights_prompt(translated_text: str, style: str, source_label: str) -> str:
+    if style not in STYLE_GUIDES:
+        raise ValueError(f"Translation Style không hợp lệ: {style}")
+
+    return f"""
+Read the full Vietnamese book text below and produce a per-chapter Vietnamese digest: for every chapter, a chapter summary and its key insights.
+
+Source label: {source_label}
+
+Writing style:
+{STYLE_GUIDES[style]["instruction"]}
+
+{_CHAPTER_INSIGHTS_OUTPUT_SPEC}
+
+Book text:
+<<<BOOK_TEXT>>>
+{translated_text}
+<<<END_BOOK_TEXT>>>
+""".strip()
+
+
+def build_chapter_insights_part_prompt(text: str, style: str, part_index: int, total_parts: int) -> str:
+    if style not in STYLE_GUIDES:
+        raise ValueError(f"Translation Style không hợp lệ: {style}")
+
+    return f"""
+This is part {part_index}/{total_parts} of a Vietnamese book. Produce a per-chapter Vietnamese digest covering ONLY the chapters that appear in this part: for each, a chapter summary and its key insights. If a chapter is cut off at a boundary of this part, summarize the portion present without mentioning the cut.
+
+Writing style:
+{STYLE_GUIDES[style]["instruction"]}
+
+{_CHAPTER_INSIGHTS_OUTPUT_SPEC}
+
+Book part:
+<<<BOOK_TEXT>>>
+{text}
+<<<END_BOOK_TEXT>>>
+""".strip()
+
+
+_CHAPTER_MARKER_PATTERN = re.compile(r"^\s*<<<CHAPTER:\s*(.+?)\s*>>>\s*$", re.MULTILINE)
+
+
+def parse_chapter_insights(document: str) -> list[ChapterInsight]:
+    matches = list(_CHAPTER_MARKER_PATTERN.finditer(document))
+    chapters: list[ChapterInsight] = []
+    for index, match in enumerate(matches):
+        title = match.group(1).strip()
+        start = match.end()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(document)
+        body = document[start:end].strip()
+        if not title or not body:
+            continue
+        slug = f"{len(chapters) + 1:02d}-{slugify_text(title) or 'chuong'}"
+        chapters.append(ChapterInsight(title=title, slug=slug, text=f"{title}\n\n{body}"))
+    if not chapters:
+        raise RuntimeError("Không tách được chương nào từ kết quả Key Insights theo chương.")
+    return chapters
+
+
+def build_chapter_insights_archive(items: list[tuple[str, str, bytes | None]]) -> bytes:
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for slug, text, audio_bytes in items:
+            archive.writestr(f"{slug}.txt", text)
+            if audio_bytes:
+                archive.writestr(f"{slug}.mp3", audio_bytes)
+    return buffer.getvalue()
 
 
 def make_gemini_client(settings: AppSettings):
@@ -748,6 +849,76 @@ def generate_insights_document(
         },
     )
     return insights_text
+
+
+def generate_chapter_insights(
+    translated_text: str,
+    style: str,
+    settings: AppSettings,
+    source_label: str,
+    progress_callback: Callable[[str], None] | None = None,
+) -> list[ChapterInsight]:
+    if style not in STYLE_GUIDES:
+        raise ValueError(f"Translation Style không hợp lệ: {style}")
+
+    cache_key = chapter_insights_cache_key(translated_text, style, settings)
+    cached_document = read_insights_cache(settings, cache_key)
+    if cached_document is not None:
+        if progress_callback:
+            progress_callback("Dùng cache Key Insights & Tóm tắt theo chương")
+        return parse_chapter_insights(cached_document)
+
+    if byte_len(translated_text) <= settings.insights_max_input_bytes:
+        mode = "single"
+        part_count = 1
+        document = generate_text_with_gemini(
+            prompt=build_chapter_insights_prompt(translated_text, style, source_label),
+            style=style,
+            settings=settings,
+            label="Gemini Insights chương",
+            progress_callback=progress_callback,
+        )
+    else:
+        pieces = split_text_for_translation(translated_text, settings.insights_max_input_bytes)
+        mode = "parts"
+        part_count = len(pieces)
+        part_documents = []
+        for index, piece in enumerate(pieces, start=1):
+            if progress_callback:
+                progress_callback(f"Đang tóm tắt chương trong phần {index}/{len(pieces)}")
+            part_documents.append(
+                generate_text_with_gemini(
+                    prompt=build_chapter_insights_part_prompt(piece, style, index, len(pieces)),
+                    style=style,
+                    settings=settings,
+                    label=f"Gemini Insights chương {index}/{len(pieces)}",
+                    progress_callback=progress_callback,
+                )
+            )
+        document = "\n\n".join(part_documents)
+
+    document = document.strip()
+    if not document:
+        raise RuntimeError("Gemini không trả về Key Insights & Tóm tắt theo chương.")
+
+    # Parse trước khi ghi cache để output hỏng (thiếu marker) không bị cache lại.
+    chapters = parse_chapter_insights(document)
+
+    write_insights_cache(
+        settings,
+        cache_key,
+        document,
+        metadata={
+            "style": style,
+            "model": settings.gemini_model,
+            "prompt_version": CHAPTER_INSIGHTS_PROMPT_VERSION,
+            "text_hash": sha256_text(translated_text),
+            "mode": mode,
+            "part_count": part_count,
+            "chapter_count": len(chapters),
+        },
+    )
+    return chapters
 
 
 def process_pdf_translation(
@@ -1197,6 +1368,17 @@ def insights_cache_key(translated_text: str, style: str, settings: AppSettings) 
         "style": style,
         "model": settings.gemini_model,
         "prompt_version": INSIGHTS_PROMPT_VERSION,
+        "max_input_bytes": settings.insights_max_input_bytes,
+    }
+    return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+def chapter_insights_cache_key(translated_text: str, style: str, settings: AppSettings) -> str:
+    payload = {
+        "text_hash": sha256_text(translated_text),
+        "style": style,
+        "model": settings.gemini_model,
+        "prompt_version": CHAPTER_INSIGHTS_PROMPT_VERSION,
         "max_input_bytes": settings.insights_max_input_bytes,
     }
     return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))

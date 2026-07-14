@@ -16,6 +16,8 @@ from ebook_maker import (
     STYLE_GUIDES,
     TTS_SPEED_OPTIONS,
     VOICE_OPTIONS,
+    build_chapter_insights_archive,
+    generate_chapter_insights,
     generate_insights_document,
     load_settings,
     missing_settings,
@@ -80,13 +82,16 @@ with left:
     )
     make_full_audiobook = st.checkbox("Audiobook đầy đủ", value=True)
     make_insights = st.checkbox("Tạo Key Insights & Tóm tắt", value=False)
+    make_chapter_insights = st.checkbox(
+        "Key Insights & Tóm tắt theo chương (MP3 riêng từng chương)", value=False
+    )
     run_button = st.button(
         "Bắt đầu xử lý",
         type="primary",
         use_container_width=True,
         disabled=uploaded_file is None
         or bool(missing)
-        or not (make_full_audiobook or make_insights),
+        or not (make_full_audiobook or make_insights or make_chapter_insights),
     )
 
 with right:
@@ -148,6 +153,45 @@ if run_button and uploaded_file is not None:
                 st.session_state.pop("insights_text", None)
                 st.session_state.pop("insights_audio_bytes", None)
                 st.session_state.pop("insights_tts_chunk_count", None)
+
+            if make_chapter_insights:
+                st.write("Đang tạo Key Insights & Tóm tắt theo chương")
+                chapters = generate_chapter_insights(
+                    translated_text=translation_result.translated_text,
+                    style=translation_style,
+                    settings=settings,
+                    source_label=uploaded_file.name,
+                    progress_callback=st.write,
+                )
+                chapter_results = []
+                for index, chapter in enumerate(chapters, start=1):
+                    st.write(f"Đang tạo MP3 chương {index}/{len(chapters)}: {chapter.title}")
+                    chapter_audio, chapter_chunks = synthesize_audiobook_mp3(
+                        text=chapter.text,
+                        voice_label=voice_selection,
+                        speaking_rate=TTS_SPEED_OPTIONS[tts_speed_label],
+                        settings=settings,
+                        progress_callback=st.write,
+                    )
+                    chapter_results.append(
+                        {
+                            "title": chapter.title,
+                            "slug": chapter.slug,
+                            "text": chapter.text,
+                            "audio_bytes": chapter_audio,
+                            "tts_chunk_count": chapter_chunks,
+                        }
+                    )
+                st.session_state.chapter_insights = chapter_results
+                st.session_state.chapter_insights_zip = build_chapter_insights_archive(
+                    [
+                        (item["slug"], item["text"], item["audio_bytes"])
+                        for item in chapter_results
+                    ]
+                )
+            else:
+                st.session_state.pop("chapter_insights", None)
+                st.session_state.pop("chapter_insights_zip", None)
 
             st.session_state.translation = translation_result.translated_text
             st.session_state.translation_chunk_count = translation_result.chunk_count
@@ -239,3 +283,32 @@ if "insights_text" in st.session_state:
             mime="audio/mpeg",
             use_container_width=True,
         )
+
+if "chapter_insights" in st.session_state:
+    st.divider()
+    st.subheader("Key Insights & Tóm tắt theo chương")
+    st.download_button(
+        "Tải ZIP tất cả chương (TXT + MP3)",
+        data=st.session_state.chapter_insights_zip,
+        file_name=f"{st.session_state.output_stem}.chapters.vi.zip",
+        mime="application/zip",
+        use_container_width=True,
+    )
+    for index, chapter in enumerate(st.session_state.chapter_insights, start=1):
+        with st.expander(f"{index}. {chapter['title']} · {chapter['tts_chunk_count']} đoạn TTS"):
+            st.text_area(
+                "Nội dung chương",
+                value=chapter["text"],
+                height=220,
+                label_visibility="collapsed",
+                key=f"chapter_text_{chapter['slug']}",
+            )
+            st.audio(chapter["audio_bytes"], format="audio/mp3")
+            st.download_button(
+                "Tải MP3 chương này",
+                data=chapter["audio_bytes"],
+                file_name=f"{st.session_state.output_stem}.{chapter['slug']}.vi.mp3",
+                mime="audio/mpeg",
+                use_container_width=True,
+                key=f"chapter_mp3_{chapter['slug']}",
+            )
