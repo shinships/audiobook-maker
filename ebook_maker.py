@@ -109,6 +109,49 @@ VOICE_OPTIONS = {
 DEFAULT_VOICE_LABEL = "Dễ thương"
 
 
+# --- TTS engines -----------------------------------------------------------
+# "google" = Google Cloud TTS (mặc định, gọi qua mạng, giọng Chirp3-HD).
+# "vieneu"  = VieNeu-TTS chạy local (ONNX/CPU, model tự tải lần đầu, offline).
+TTS_ENGINE_GOOGLE = "google"
+TTS_ENGINE_VIENEU = "vieneu"
+TTS_ENGINES = (TTS_ENGINE_GOOGLE, TTS_ENGINE_VIENEU)
+DEFAULT_TTS_ENGINE = TTS_ENGINE_GOOGLE
+
+# Style đọc của VieNeu (tham số `style` của infer).
+VIENEU_STYLES = {"tu_nhien", "tin_tuc", "doc_truyen"}
+
+
+@dataclass(frozen=True)
+class VieneuVoiceOption:
+    name: str  # key truyền vào infer(voice=...)
+    gender: str
+    region: str
+    style: str  # tu_nhien | tin_tuc | doc_truyen
+    description: str
+
+
+# 14 giọng preset của VieNeu-TTS v3 Turbo (lấy từ list_preset_voices()). Danh sách
+# ổn định theo phiên bản model; nếu đổi model phải cập nhật lại đây.
+VIENEU_VOICE_OPTIONS = {
+    "Ngọc Linh (kể chuyện)": VieneuVoiceOption("Ngọc Linh", "FEMALE", "Bắc", "doc_truyen", "nữ, Bắc, kể chuyện"),
+    "Thái Sơn (kể chuyện)": VieneuVoiceOption("Thái Sơn", "MALE", "Nam", "doc_truyen", "nam, Nam, kể chuyện"),
+    "Thanh Bình (kể chuyện)": VieneuVoiceOption("Thanh Bình", "MALE", "Bắc", "doc_truyen", "nam, Bắc, kể chuyện"),
+    "Thục Đoan (kể chuyện)": VieneuVoiceOption("Thục Đoan", "FEMALE", "Nam", "doc_truyen", "nữ, Nam, kể chuyện"),
+    "Trúc Ly (tự nhiên)": VieneuVoiceOption("Trúc Ly", "FEMALE", "Bắc", "tu_nhien", "nữ, Bắc, tự nhiên"),
+    "Đoan Trang (tự nhiên)": VieneuVoiceOption("Đoan Trang", "FEMALE", "Bắc", "tu_nhien", "nữ, Bắc, tự nhiên"),
+    "Phạm Tuyên (tự nhiên)": VieneuVoiceOption("Phạm Tuyên", "MALE", "Bắc", "tu_nhien", "nam, Bắc, tự nhiên"),
+    "Xuân Vĩnh (tự nhiên)": VieneuVoiceOption("Xuân Vĩnh", "MALE", "Nam", "tu_nhien", "nam, Nam, tự nhiên"),
+    "Quang Sơn (tự nhiên)": VieneuVoiceOption("Quang Sơn", "MALE", "Trung", "tu_nhien", "nam, Trung, tự nhiên"),
+    "Ngọc Trân (tự nhiên)": VieneuVoiceOption("Ngọc Trân", "FEMALE", "Trung", "tu_nhien", "nữ, Trung, tự nhiên"),
+    "Mai Anh (tin tức)": VieneuVoiceOption("Mai Anh", "FEMALE", "Bắc", "tin_tuc", "nữ, Bắc, tin tức"),
+    "Minh Đức (tin tức)": VieneuVoiceOption("Minh Đức", "MALE", "Bắc", "tin_tuc", "nam, Bắc, tin tức"),
+    "Minh Triết (tin tức)": VieneuVoiceOption("Minh Triết", "MALE", "Nam", "tin_tuc", "nam, Nam, tin tức"),
+    "Thùy Dung (tin tức)": VieneuVoiceOption("Thùy Dung", "FEMALE", "Nam", "tin_tuc", "nữ, Nam, tin tức"),
+}
+
+DEFAULT_VIENEU_VOICE_LABEL = "Ngọc Linh (kể chuyện)"
+
+
 @dataclass(frozen=True)
 class AppSettings:
     project_id: str
@@ -136,6 +179,11 @@ class AppSettings:
     insights_cache_dir: str = "outputs/cache/insights_docs"
     enable_insights_cache: bool = True
     insights_max_input_bytes: int = 1_500_000
+    tts_engine: str = DEFAULT_TTS_ENGINE
+    vieneu_precision: str = "int8"
+    vieneu_threads: int = 0
+    vieneu_mp3_bitrate: str = "128k"
+    ffmpeg_path: str = "ffmpeg"
 
 
 @dataclass(frozen=True)
@@ -223,6 +271,11 @@ def load_settings() -> AppSettings:
         enable_insights_cache=os.getenv("ENABLE_INSIGHTS_CACHE", "true").strip().lower()
         in {"1", "true", "yes", "y"},
         insights_max_input_bytes=int(os.getenv("INSIGHTS_MAX_INPUT_BYTES", "1500000")),
+        tts_engine=os.getenv("TTS_ENGINE", DEFAULT_TTS_ENGINE).strip().lower(),
+        vieneu_precision=os.getenv("VIENEU_PRECISION", "int8").strip(),
+        vieneu_threads=int(os.getenv("VIENEU_THREADS", "0")),
+        vieneu_mp3_bitrate=os.getenv("VIENEU_MP3_BITRATE", "128k").strip(),
+        ffmpeg_path=os.getenv("FFMPEG_PATH", "ffmpeg").strip(),
     )
 
 
@@ -1510,13 +1563,29 @@ def write_insights_cache(
     temp_path.replace(cache_path)
 
 
-def tts_cache_key(text: str, selected_voice: VoiceOption, speaking_rate: float) -> str:
-    payload = {
-        "text_hash": sha256_text(text),
-        "voice_name": selected_voice.name,
-        "voice_gender": selected_voice.gender,
-        "speaking_rate": speaking_rate,
-    }
+def tts_cache_key(
+    text: str,
+    selected_voice,
+    speaking_rate: float,
+    engine: str = TTS_ENGINE_GOOGLE,
+    style: str | None = None,
+) -> str:
+    # Giữ nguyên payload cũ cho Google để không vô hiệu hoá cache MP3 đã có; VieNeu
+    # dùng payload riêng có engine + style (VieNeu không dùng speaking_rate).
+    if engine == TTS_ENGINE_GOOGLE:
+        payload = {
+            "text_hash": sha256_text(text),
+            "voice_name": selected_voice.name,
+            "voice_gender": selected_voice.gender,
+            "speaking_rate": speaking_rate,
+        }
+    else:
+        payload = {
+            "engine": engine,
+            "text_hash": sha256_text(text),
+            "voice_name": selected_voice.name,
+            "style": style,
+        }
     return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
 
@@ -2163,6 +2232,65 @@ def _synthesize_sdk_piece_with_resplit(
     return response.audio_content
 
 
+# --- VieNeu-TTS (local) backend --------------------------------------------
+_vieneu_model_lock = threading.Lock()
+_vieneu_model_cache: dict[tuple, object] = {}
+
+
+def get_vieneu_model(settings: AppSettings):
+    # Model VieNeu nặng (tải + load ~40s lần đầu). Cache theo (precision, threads)
+    # trong process, khoá lại vì infer chạy tuần tự trên một instance.
+    from vieneu import Vieneu
+
+    key = (settings.vieneu_precision, settings.vieneu_threads)
+    with _vieneu_model_lock:
+        model = _vieneu_model_cache.get(key)
+        if model is None:
+            model = Vieneu(precision=settings.vieneu_precision, threads=settings.vieneu_threads)
+            _vieneu_model_cache[key] = model
+        return model
+
+
+def audio_array_to_mp3(audio, sample_rate: int, settings: AppSettings) -> bytes:
+    # numpy float32 -> WAV PCM16 trong RAM -> ffmpeg (libmp3lame) -> MP3 bytes.
+    import io
+
+    import soundfile as sf
+
+    buffer = io.BytesIO()
+    sf.write(buffer, audio, sample_rate, format="WAV", subtype="PCM_16")
+    proc = subprocess.run(
+        [
+            settings.ffmpeg_path, "-hide_banner", "-loglevel", "error",
+            "-i", "pipe:0",
+            "-codec:a", "libmp3lame", "-b:a", settings.vieneu_mp3_bitrate,
+            "-write_id3v2", "0", "-f", "mp3", "pipe:1",
+        ],
+        input=buffer.getvalue(),
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "Chuyển WAV sang MP3 bằng ffmpeg thất bại: "
+            + proc.stderr.decode("utf-8", errors="replace")[:500]
+        )
+    return proc.stdout
+
+
+def synthesize_with_vieneu(
+    chunks: list[str],
+    voice_name: str,
+    style: str,
+    settings: AppSettings,
+) -> bytes:
+    import numpy as np
+
+    model = get_vieneu_model(settings)
+    arrays = [model.infer(chunk, voice=voice_name, style=style) for chunk in chunks]
+    audio = np.concatenate(arrays) if len(arrays) > 1 else arrays[0]
+    return audio_array_to_mp3(audio, model.sample_rate, settings)
+
+
 def strip_id3v2_tag(audio_bytes: bytes) -> bytes:
     if len(audio_bytes) < 10 or audio_bytes[:3] != b"ID3":
         return audio_bytes
@@ -2185,11 +2313,24 @@ def synthesize_audiobook_mp3(
     speaking_rate: float,
     settings: AppSettings,
     progress_callback: Callable[[str], None] | None = None,
+    engine: str | None = None,
 ) -> tuple[bytes, int]:
-    if voice_label not in VOICE_OPTIONS:
-        raise ValueError(f"Voice Selection không hợp lệ: {voice_label}")
-    if speaking_rate not in TTS_SPEED_OPTIONS.values():
-        raise ValueError("Tốc độ đọc TTS không hợp lệ.")
+    engine = (engine or settings.tts_engine or DEFAULT_TTS_ENGINE).strip().lower()
+    if engine not in TTS_ENGINES:
+        raise ValueError(f"TTS engine không hợp lệ: {engine}")
+
+    if engine == TTS_ENGINE_VIENEU:
+        if voice_label not in VIENEU_VOICE_OPTIONS:
+            raise ValueError(f"Giọng VieNeu không hợp lệ: {voice_label}")
+        selected_voice = VIENEU_VOICE_OPTIONS[voice_label]
+        vieneu_style = selected_voice.style
+    else:
+        if voice_label not in VOICE_OPTIONS:
+            raise ValueError(f"Voice Selection không hợp lệ: {voice_label}")
+        if speaking_rate not in TTS_SPEED_OPTIONS.values():
+            raise ValueError("Tốc độ đọc TTS không hợp lệ.")
+        selected_voice = VOICE_OPTIONS[voice_label]
+        vieneu_style = None
 
     chunks = split_text_for_tts(
         text,
@@ -2199,16 +2340,22 @@ def synthesize_audiobook_mp3(
     if not chunks:
         raise ValueError("Không có text để tạo audio.")
 
-    selected_voice = VOICE_OPTIONS[voice_label]
     audio_parts: list[bytes | None] = [None] * len(chunks)
 
     def synthesize_chunk(index: int, chunk: str) -> tuple[int, bytes, bool]:
-        cache_key = tts_cache_key(chunk, selected_voice, speaking_rate)
+        cache_key = tts_cache_key(chunk, selected_voice, speaking_rate, engine=engine, style=vieneu_style)
         cached_audio = read_tts_cache(settings, cache_key)
         if cached_audio is not None:
             return index, strip_id3v2_tag(cached_audio), True
 
-        if settings.tts_use_rest:
+        if engine == TTS_ENGINE_VIENEU:
+            audio_part = synthesize_with_vieneu(
+                chunks=[chunk],
+                voice_name=selected_voice.name,
+                style=vieneu_style,
+                settings=settings,
+            )
+        elif settings.tts_use_rest:
             audio_part = synthesize_with_gcloud_rest(
                 chunks=[chunk],
                 selected_voice=selected_voice,
@@ -2237,7 +2384,11 @@ def synthesize_audiobook_mp3(
         write_tts_cache(settings, cache_key, audio_part)
         return index, audio_part, False
 
-    max_workers = max(1, min(settings.tts_max_workers, len(chunks)))
+    # VieNeu chạy tuần tự trên một model instance (CPU-bound, không an toàn đa luồng).
+    if engine == TTS_ENGINE_VIENEU:
+        max_workers = 1
+    else:
+        max_workers = max(1, min(settings.tts_max_workers, len(chunks)))
     if progress_callback:
         progress_callback(f"TTS dùng {max_workers} worker cho {len(chunks)} đoạn")
 

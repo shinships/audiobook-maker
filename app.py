@@ -11,10 +11,15 @@ import streamlit as st
 
 from ebook_maker import (
     DEFAULT_TRANSLATION_STYLE,
+    DEFAULT_TTS_ENGINE,
     DEFAULT_TTS_SPEED_LABEL,
+    DEFAULT_VIENEU_VOICE_LABEL,
     DEFAULT_VOICE_LABEL,
     STYLE_GUIDES,
+    TTS_ENGINE_GOOGLE,
+    TTS_ENGINE_VIENEU,
     TTS_SPEED_OPTIONS,
+    VIENEU_VOICE_OPTIONS,
     VOICE_OPTIONS,
     build_chapter_insights_archive,
     generate_chapter_insights,
@@ -67,19 +72,36 @@ with left:
         options=list(STYLE_GUIDES.keys()),
         index=list(STYLE_GUIDES.keys()).index(DEFAULT_TRANSLATION_STYLE),
     )
-    voice_selection = st.selectbox(
-        "Voice Selection",
-        options=list(VOICE_OPTIONS.keys()),
-        index=list(VOICE_OPTIONS.keys()).index(DEFAULT_VOICE_LABEL),
-        format_func=lambda label: (
-            f"{label} · {VOICE_OPTIONS[label].description} · {VOICE_OPTIONS[label].name}"
-        ),
+    tts_engine_label = st.selectbox(
+        "TTS Engine",
+        options=["Google Cloud", "VieNeu (local, offline)"],
+        index=0 if DEFAULT_TTS_ENGINE == TTS_ENGINE_GOOGLE else 1,
     )
-    tts_speed_label = st.selectbox(
-        "TTS Speed",
-        options=list(TTS_SPEED_OPTIONS.keys()),
-        index=list(TTS_SPEED_OPTIONS.keys()).index(DEFAULT_TTS_SPEED_LABEL),
-    )
+    tts_engine = TTS_ENGINE_VIENEU if tts_engine_label.startswith("VieNeu") else TTS_ENGINE_GOOGLE
+
+    if tts_engine == TTS_ENGINE_VIENEU:
+        voice_selection = st.selectbox(
+            "Voice Selection",
+            options=list(VIENEU_VOICE_OPTIONS.keys()),
+            index=list(VIENEU_VOICE_OPTIONS.keys()).index(DEFAULT_VIENEU_VOICE_LABEL),
+            format_func=lambda label: f"{label} · {VIENEU_VOICE_OPTIONS[label].description}",
+        )
+        st.caption("VieNeu chạy local trên CPU — chậm hơn Google nhiều, phù hợp bản tóm tắt ngắn. Tốc độ đọc không áp dụng.")
+        tts_speed_label = DEFAULT_TTS_SPEED_LABEL
+    else:
+        voice_selection = st.selectbox(
+            "Voice Selection",
+            options=list(VOICE_OPTIONS.keys()),
+            index=list(VOICE_OPTIONS.keys()).index(DEFAULT_VOICE_LABEL),
+            format_func=lambda label: (
+                f"{label} · {VOICE_OPTIONS[label].description} · {VOICE_OPTIONS[label].name}"
+            ),
+        )
+        tts_speed_label = st.selectbox(
+            "TTS Speed",
+            options=list(TTS_SPEED_OPTIONS.keys()),
+            index=list(TTS_SPEED_OPTIONS.keys()).index(DEFAULT_TTS_SPEED_LABEL),
+        )
     make_full_audiobook = st.checkbox("Audiobook đầy đủ", value=True)
     make_insights = st.checkbox("Tạo Key Insights & Tóm tắt", value=False)
     make_chapter_insights = st.checkbox(
@@ -132,6 +154,7 @@ if run_button and uploaded_file is not None:
                     speaking_rate=TTS_SPEED_OPTIONS[tts_speed_label],
                     settings=settings,
                     progress_callback=st.write,
+                    engine=tts_engine,
                 )
                 st.session_state.audio_bytes = audio_bytes
                 st.session_state.tts_chunk_count = chunk_count
@@ -155,6 +178,7 @@ if run_button and uploaded_file is not None:
                     speaking_rate=TTS_SPEED_OPTIONS[tts_speed_label],
                     settings=settings,
                     progress_callback=st.write,
+                    engine=tts_engine,
                 )
                 st.session_state.insights_text = insights_text
                 st.session_state.insights_audio_bytes = insights_audio_bytes
@@ -183,6 +207,7 @@ if run_button and uploaded_file is not None:
                         speaking_rate=TTS_SPEED_OPTIONS[tts_speed_label],
                         settings=settings,
                         progress_callback=st.write,
+                        engine=tts_engine,
                     )
                     chapter_results.append(
                         {
