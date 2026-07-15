@@ -355,6 +355,8 @@ Source text:
 # cache key nên bump là cách duy nhất để vô hiệu cache cũ.
 INSIGHTS_PROMPT_VERSION = "insights-v1"
 CHAPTER_INSIGHTS_PROMPT_VERSION = "chapter-insights-v1"
+CHAPTER_NARRATIVE_PROMPT_VERSION = "chapter-narrative-v1"
+NARRATIVE_FINAL_CHAPTER_TITLE = "Tổng kết"
 INSIGHTS_SUMMARY_HEADING = "TÓM TẮT SÁCH"
 INSIGHTS_KEY_POINTS_HEADING = "NHỮNG Ý CHÍNH"
 
@@ -500,6 +502,70 @@ Writing style:
 {STYLE_GUIDES[style]["instruction"]}
 
 {_CHAPTER_INSIGHTS_OUTPUT_SPEC}
+
+Book part:
+<<<BOOK_TEXT>>>
+{text}
+<<<END_BOOK_TEXT>>>
+""".strip()
+
+
+_CHAPTER_NARRATIVE_OUTPUT_SPEC = f"""
+Required output structure: for EACH chapter, output exactly this block (plain text):
+
+<<<CHAPTER: tên chương bằng tiếng Việt>>>
+<một bài kể liền mạch 250-450 từ tóm lược nội dung và bài học của chương>
+
+Rules:
+- The marker line <<<CHAPTER: ...>>> must appear exactly once per chapter, on its own line, keeping the ASCII word CHAPTER unchanged.
+- Identify chapters from the book's own headings. If the text has no clear chapters, divide it into 5-10 logical sections with short descriptive Vietnamese names.
+- Each chapter block is a seamless narrated piece in the style of audio book summaries (like Blinkist): open with a hook sentence that sparks curiosity, speak directly to the listener as "bạn", weave the chapter's key ideas and the most vivid example or story into flowing paragraphs, and close with one takeaway sentence.
+- NO sub-headings, NO numbered lists, NO bullet points inside a chapter — only flowing paragraphs. Where natural, add a short transition sentence connecting from the previous chapter so the whole book listens as one continuous story.
+- Write ONLY in Vietnamese (except the CHAPTER marker keyword).
+- Plain text for text-to-speech: NO markdown symbols (#, *, -, _, |), no bullet characters, no tables, no URLs; write numbers and abbreviations so they read aloud naturally.
+- Use complete sentences ending with periods.
+- Do not invent content not present in the book; keep author names, terms, and numbers accurate.
+- No preamble, no commentary, no closing note. Output starts with the first <<<CHAPTER: ...>>> line.
+""".strip()
+
+_CHAPTER_NARRATIVE_FINAL_BLOCK_RULE = f"""
+- After the last chapter, add one final block <<<CHAPTER: {NARRATIVE_FINAL_CHAPTER_TITLE}>>> (150-300 từ) that wraps up the whole book: the single biggest message and the 3-5 most important lessons, still written as flowing paragraphs with no lists.
+""".strip()
+
+
+def build_chapter_narrative_prompt(translated_text: str, style: str, source_label: str) -> str:
+    if style not in STYLE_GUIDES:
+        raise ValueError(f"Translation Style không hợp lệ: {style}")
+
+    return f"""
+Read the full Vietnamese book text below and turn it into a per-chapter narrated Vietnamese digest, in the seamless storytelling style of audio book summary apps like Blinkist.
+
+Source label: {source_label}
+
+Writing style:
+{STYLE_GUIDES[style]["instruction"]}
+
+{_CHAPTER_NARRATIVE_OUTPUT_SPEC}
+{_CHAPTER_NARRATIVE_FINAL_BLOCK_RULE}
+
+Book text:
+<<<BOOK_TEXT>>>
+{translated_text}
+<<<END_BOOK_TEXT>>>
+""".strip()
+
+
+def build_chapter_narrative_part_prompt(text: str, style: str, part_index: int, total_parts: int) -> str:
+    if style not in STYLE_GUIDES:
+        raise ValueError(f"Translation Style không hợp lệ: {style}")
+
+    return f"""
+This is part {part_index}/{total_parts} of a Vietnamese book. Turn it into a per-chapter narrated Vietnamese digest in the seamless storytelling style of audio book summary apps like Blinkist, covering ONLY the chapters that appear in this part. If a chapter is cut off at a boundary of this part, narrate the portion present without mentioning the cut. Do NOT add any whole-book wrap-up block.
+
+Writing style:
+{STYLE_GUIDES[style]["instruction"]}
+
+{_CHAPTER_NARRATIVE_OUTPUT_SPEC}
 
 Book part:
 <<<BOOK_TEXT>>>
@@ -857,22 +923,29 @@ def generate_chapter_insights(
     settings: AppSettings,
     source_label: str,
     progress_callback: Callable[[str], None] | None = None,
+    narrative: bool = False,
 ) -> list[ChapterInsight]:
     if style not in STYLE_GUIDES:
         raise ValueError(f"Translation Style không hợp lệ: {style}")
 
-    cache_key = chapter_insights_cache_key(translated_text, style, settings)
+    build_full_prompt = build_chapter_narrative_prompt if narrative else build_chapter_insights_prompt
+    build_part_prompt = (
+        build_chapter_narrative_part_prompt if narrative else build_chapter_insights_part_prompt
+    )
+    format_label = "liền mạch" if narrative else "theo chương"
+
+    cache_key = chapter_insights_cache_key(translated_text, style, settings, narrative=narrative)
     cached_document = read_insights_cache(settings, cache_key)
     if cached_document is not None:
         if progress_callback:
-            progress_callback("Dùng cache Key Insights & Tóm tắt theo chương")
+            progress_callback(f"Dùng cache Key Insights & Tóm tắt {format_label}")
         return parse_chapter_insights(cached_document)
 
     if byte_len(translated_text) <= settings.insights_max_input_bytes:
         mode = "single"
         part_count = 1
         document = generate_text_with_gemini(
-            prompt=build_chapter_insights_prompt(translated_text, style, source_label),
+            prompt=build_full_prompt(translated_text, style, source_label),
             style=style,
             settings=settings,
             label="Gemini Insights chương",
@@ -888,7 +961,7 @@ def generate_chapter_insights(
                 progress_callback(f"Đang tóm tắt chương trong phần {index}/{len(pieces)}")
             part_documents.append(
                 generate_text_with_gemini(
-                    prompt=build_chapter_insights_part_prompt(piece, style, index, len(pieces)),
+                    prompt=build_part_prompt(piece, style, index, len(pieces)),
                     style=style,
                     settings=settings,
                     label=f"Gemini Insights chương {index}/{len(pieces)}",
@@ -911,7 +984,10 @@ def generate_chapter_insights(
         metadata={
             "style": style,
             "model": settings.gemini_model,
-            "prompt_version": CHAPTER_INSIGHTS_PROMPT_VERSION,
+            "prompt_version": (
+                CHAPTER_NARRATIVE_PROMPT_VERSION if narrative else CHAPTER_INSIGHTS_PROMPT_VERSION
+            ),
+            "format": "narrative" if narrative else "structured",
             "text_hash": sha256_text(translated_text),
             "mode": mode,
             "part_count": part_count,
@@ -1373,12 +1449,19 @@ def insights_cache_key(translated_text: str, style: str, settings: AppSettings) 
     return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
 
-def chapter_insights_cache_key(translated_text: str, style: str, settings: AppSettings) -> str:
+def chapter_insights_cache_key(
+    translated_text: str,
+    style: str,
+    settings: AppSettings,
+    narrative: bool = False,
+) -> str:
     payload = {
         "text_hash": sha256_text(translated_text),
         "style": style,
         "model": settings.gemini_model,
-        "prompt_version": CHAPTER_INSIGHTS_PROMPT_VERSION,
+        "prompt_version": (
+            CHAPTER_NARRATIVE_PROMPT_VERSION if narrative else CHAPTER_INSIGHTS_PROMPT_VERSION
+        ),
         "max_input_bytes": settings.insights_max_input_bytes,
     }
     return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))

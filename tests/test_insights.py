@@ -7,9 +7,11 @@ import pytest
 from ebook_maker import (
     INSIGHTS_KEY_POINTS_HEADING,
     INSIGHTS_SUMMARY_HEADING,
+    NARRATIVE_FINAL_CHAPTER_TITLE,
     AppSettings,
     build_chapter_insights_archive,
     build_chapter_insights_prompt,
+    build_chapter_narrative_prompt,
     build_insights_prompt,
     chapter_insights_cache_key,
     generate_chapter_insights,
@@ -260,6 +262,70 @@ def test_build_chapter_insights_prompt_structure():
 
     with pytest.raises(ValueError):
         build_chapter_insights_prompt("Nội dung sách.", "Kiểu không tồn tại", "book.epub")
+
+
+def test_build_chapter_narrative_prompt_structure():
+    prompt = build_chapter_narrative_prompt("Nội dung sách.", "Gen-Z", "book.epub")
+
+    assert "<<<CHAPTER:" in prompt
+    assert "Blinkist" in prompt
+    assert NARRATIVE_FINAL_CHAPTER_TITLE in prompt
+    assert "<<<BOOK_TEXT>>>" in prompt
+    assert "Nội dung sách." in prompt
+    assert "TÓM TẮT CHƯƠNG" not in prompt
+
+    with pytest.raises(ValueError):
+        build_chapter_narrative_prompt("Nội dung sách.", "Kiểu không tồn tại", "book.epub")
+
+
+def test_chapter_insights_cache_key_narrative_differs(tmp_path):
+    settings = make_settings(tmp_path)
+
+    structured_key = chapter_insights_cache_key("văn bản", "Gen-Z", settings)
+    narrative_key = chapter_insights_cache_key("văn bản", "Gen-Z", settings, narrative=True)
+
+    assert structured_key != narrative_key
+    assert chapter_insights_cache_key("văn bản", "Gen-Z", settings, narrative=False) == structured_key
+
+
+FAKE_NARRATIVE_DOC = (
+    "<<<CHAPTER: Khởi đầu hành trình>>>\n"
+    "Bạn đã bao giờ tự hỏi một quyết định nhỏ có thể thay đổi cả cuộc đời chưa? "
+    "Chương mở đầu kể về nhân vật chính và quyết định rời quê hương của anh. "
+    "Bài học ở đây là mọi hành trình lớn đều bắt đầu từ một bước chân nhỏ.\n\n"
+    "<<<CHAPTER: Tổng kết>>>\n"
+    "Cuốn sách nhắc bạn rằng lòng can đảm quan trọng hơn sự hoàn hảo."
+)
+
+
+def test_generate_chapter_insights_narrative_uses_narrative_prompt(tmp_path, monkeypatch):
+    settings = make_settings(tmp_path)
+    captured = {}
+
+    def fake_generate_text_with_gemini(**kwargs):
+        captured["prompt"] = kwargs["prompt"]
+        return FAKE_NARRATIVE_DOC
+
+    monkeypatch.setattr("ebook_maker.generate_text_with_gemini", fake_generate_text_with_gemini)
+
+    chapters = generate_chapter_insights(
+        "Bản dịch tiếng Việt.", "Gen-Z", settings, "book.epub", narrative=True
+    )
+
+    assert "Blinkist" in captured["prompt"]
+    assert "TÓM TẮT CHƯƠNG" not in captured["prompt"]
+    assert [chapter.title for chapter in chapters] == [
+        "Khởi đầu hành trình",
+        NARRATIVE_FINAL_CHAPTER_TITLE,
+    ]
+
+    # Cache của narrative không được lẫn với cache structured cùng input.
+    structured_key = chapter_insights_cache_key("Bản dịch tiếng Việt.", "Gen-Z", settings)
+    assert read_insights_cache(settings, structured_key) is None
+    narrative_key = chapter_insights_cache_key(
+        "Bản dịch tiếng Việt.", "Gen-Z", settings, narrative=True
+    )
+    assert read_insights_cache(settings, narrative_key) == FAKE_NARRATIVE_DOC
 
 
 def test_build_chapter_insights_archive_contains_txt_and_mp3():

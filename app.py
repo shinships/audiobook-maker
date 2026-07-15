@@ -85,6 +85,16 @@ with left:
     make_chapter_insights = st.checkbox(
         "Key Insights & Tóm tắt theo chương (MP3 riêng từng chương)", value=False
     )
+    chapter_insights_narrative = True
+    if make_chapter_insights:
+        chapter_format_label = st.selectbox(
+            "Kiểu tóm tắt theo chương",
+            options=[
+                "Liền mạch (kiểu Blinkist)",
+                "Cấu trúc (Tóm tắt + Ý chính)",
+            ],
+        )
+        chapter_insights_narrative = chapter_format_label.startswith("Liền mạch")
     run_button = st.button(
         "Bắt đầu xử lý",
         type="primary",
@@ -162,6 +172,7 @@ if run_button and uploaded_file is not None:
                     settings=settings,
                     source_label=uploaded_file.name,
                     progress_callback=st.write,
+                    narrative=chapter_insights_narrative,
                 )
                 chapter_results = []
                 for index, chapter in enumerate(chapters, start=1):
