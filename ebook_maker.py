@@ -115,7 +115,9 @@ DEFAULT_VOICE_LABEL = "Dễ thương"
 TTS_ENGINE_GOOGLE = "google"
 TTS_ENGINE_VIENEU = "vieneu"
 TTS_ENGINES = (TTS_ENGINE_GOOGLE, TTS_ENGINE_VIENEU)
-DEFAULT_TTS_ENGINE = TTS_ENGINE_GOOGLE
+# Mặc định VieNeu (local, offline). Google Cloud TTS vẫn còn trong code như một
+# engine hợp lệ (dùng qua tham số engine=), nhưng không phải mặc định và app không chọn nó.
+DEFAULT_TTS_ENGINE = TTS_ENGINE_VIENEU
 
 # Style đọc của VieNeu (tham số `style` của infer).
 VIENEU_STYLES = {"tu_nhien", "tin_tuc", "doc_truyen"}
