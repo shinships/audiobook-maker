@@ -48,8 +48,8 @@ def test_tts_cache_key_vieneu_style_and_voice_sensitivity():
     base = tts_cache_key("Xin chào", v1, 1.1, engine=TTS_ENGINE_VIENEU, style="doc_truyen")
 
     assert tts_cache_key("Xin chào", v1, 1.1, engine=TTS_ENGINE_VIENEU, style="doc_truyen") == base
-    # speaking_rate KHÔNG ảnh hưởng key VieNeu (model không dùng tốc độ).
-    assert tts_cache_key("Xin chào", v1, 1.3, engine=TTS_ENGINE_VIENEU, style="doc_truyen") == base
+    # speaking_rate ẢNH HƯỞNG key VieNeu vì tốc độ áp qua ffmpeg atempo lên MP3 cuối.
+    assert tts_cache_key("Xin chào", v1, 1.3, engine=TTS_ENGINE_VIENEU, style="doc_truyen") != base
     assert tts_cache_key("Xin chào", v1, 1.1, engine=TTS_ENGINE_VIENEU, style="tin_tuc") != base
     assert tts_cache_key("Xin chào", v2, 1.1, engine=TTS_ENGINE_VIENEU, style="doc_truyen") != base
 
@@ -71,8 +71,15 @@ def test_synthesize_audiobook_mp3_vieneu_dispatch_and_cache(tmp_path, monkeypatc
     settings = make_settings(tmp_path)
     calls = []
 
-    def fake_vieneu(chunks, voice_name, style, settings):
-        calls.append({"chunks": list(chunks), "voice_name": voice_name, "style": style})
+    def fake_vieneu(chunks, voice_name, style, settings, speaking_rate=1.0):
+        calls.append(
+            {
+                "chunks": list(chunks),
+                "voice_name": voice_name,
+                "style": style,
+                "speaking_rate": speaking_rate,
+            }
+        )
         return b"\xff\xfbFAKEMP3"
 
     monkeypatch.setattr("ebook_maker.synthesize_with_vieneu", fake_vieneu)
@@ -86,6 +93,7 @@ def test_synthesize_audiobook_mp3_vieneu_dispatch_and_cache(tmp_path, monkeypatc
     voice = VIENEU_VOICE_OPTIONS[DEFAULT_VIENEU_VOICE_LABEL]
     assert calls[0]["voice_name"] == voice.name
     assert calls[0]["style"] == voice.style
+    assert calls[0]["speaking_rate"] == 1.1  # tốc độ đọc được truyền xuống VieNeu
 
     # Lần 2 phải dùng cache -> không gọi backend thêm.
     calls_before = len(calls)
@@ -114,6 +122,27 @@ def test_audio_array_to_mp3_builds_ffmpeg_command(tmp_path, monkeypatch):
     assert "96k" in captured["cmd"]
     assert captured["cmd"][0] == "ffmpeg"
     assert captured["input_len"] > 0  # WAV đã được ghi vào buffer
+    # Tốc độ mặc định 1.0 -> không thêm bộ lọc atempo.
+    assert "-filter:a" not in captured["cmd"]
+
+
+def test_audio_array_to_mp3_applies_atempo_when_rate_not_one(tmp_path, monkeypatch):
+    settings = make_settings(tmp_path, ffmpeg_path="ffmpeg")
+    captured = {}
+
+    def fake_run(cmd, input=None, capture_output=False):
+        captured["cmd"] = cmd
+        return types.SimpleNamespace(returncode=0, stdout=b"MP3BYTES", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    audio_array_to_mp3(np.zeros(1000, dtype=np.float32), 48000, settings, speaking_rate=1.2)
+
+    cmd = captured["cmd"]
+    assert "-filter:a" in cmd
+    assert cmd[cmd.index("-filter:a") + 1] == "atempo=1.2"
+    # atempo phải nằm trước codec đầu ra.
+    assert cmd.index("-filter:a") < cmd.index("libmp3lame")
 
 
 def test_audio_array_to_mp3_raises_on_ffmpeg_error(tmp_path, monkeypatch):

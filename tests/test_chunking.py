@@ -87,8 +87,8 @@ def test_split_text_for_tts_strips_repeated_bullets():
 
 def test_default_translation_style_and_tts_speed():
     assert DEFAULT_TRANSLATION_STYLE == "Gen-Z"
-    assert DEFAULT_TTS_SPEED_LABEL == "1.1x"
-    assert TTS_SPEED_OPTIONS[DEFAULT_TTS_SPEED_LABEL] == 1.1
+    assert DEFAULT_TTS_SPEED_LABEL == "1.2x"
+    assert TTS_SPEED_OPTIONS[DEFAULT_TTS_SPEED_LABEL] == 1.2
 
 
 def test_new_voice_labels_are_available():

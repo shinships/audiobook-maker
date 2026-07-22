@@ -76,8 +76,12 @@ with left:
         index=list(VIENEU_VOICE_OPTIONS.keys()).index(DEFAULT_VIENEU_VOICE_LABEL),
         format_func=lambda label: f"{label} · {VIENEU_VOICE_OPTIONS[label].description}",
     )
-    st.caption("VieNeu chạy local trên CPU — chậm, phù hợp bản tóm tắt ngắn. Tốc độ đọc không áp dụng.")
-    tts_speed_label = DEFAULT_TTS_SPEED_LABEL
+    tts_speed_label = st.selectbox(
+        "TTS Speed",
+        options=list(TTS_SPEED_OPTIONS.keys()),
+        index=list(TTS_SPEED_OPTIONS.keys()).index(DEFAULT_TTS_SPEED_LABEL),
+    )
+    st.caption("VieNeu chạy local trên CPU — chậm, phù hợp bản tóm tắt ngắn. Tốc độ đọc chỉnh bằng ffmpeg (atempo, giữ nguyên cao độ).")
     make_full_audiobook = st.checkbox("Audiobook đầy đủ", value=True)
     make_insights = st.checkbox("Tạo Key Insights & Tóm tắt", value=False)
     make_chapter_insights = st.checkbox(

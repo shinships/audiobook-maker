@@ -60,7 +60,7 @@ TTS_SPEED_OPTIONS = {
     "1.2x": 1.2,
     "1.3x": 1.3,
 }
-DEFAULT_TTS_SPEED_LABEL = "1.1x"
+DEFAULT_TTS_SPEED_LABEL = "1.2x"
 SUPPORTED_EBOOK_EXTENSIONS = {".pdf", ".epub"}
 TTS_SENTENCE_ENDINGS = ".!?\u3002\uff01\uff1f\u2026"
 TTS_TRAILING_SOFT_PUNCTUATION = ",;:\uff0c\uff1b\uff1a"
@@ -1573,7 +1573,8 @@ def tts_cache_key(
     style: str | None = None,
 ) -> str:
     # Giữ nguyên payload cũ cho Google để không vô hiệu hoá cache MP3 đã có; VieNeu
-    # dùng payload riêng có engine + style (VieNeu không dùng speaking_rate).
+    # dùng payload riêng có engine + style. speaking_rate nằm trong key cả hai engine
+    # vì VieNeu áp tốc độ đọc qua ffmpeg atempo lên MP3 cuối (rate khác -> MP3 khác).
     if engine == TTS_ENGINE_GOOGLE:
         payload = {
             "text_hash": sha256_text(text),
@@ -1587,6 +1588,7 @@ def tts_cache_key(
             "text_hash": sha256_text(text),
             "voice_name": selected_voice.name,
             "style": style,
+            "speaking_rate": speaking_rate,
         }
     return sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
@@ -2253,18 +2255,26 @@ def get_vieneu_model(settings: AppSettings):
         return model
 
 
-def audio_array_to_mp3(audio, sample_rate: int, settings: AppSettings) -> bytes:
+def audio_array_to_mp3(
+    audio, sample_rate: int, settings: AppSettings, speaking_rate: float = 1.0
+) -> bytes:
     # numpy float32 -> WAV PCM16 trong RAM -> ffmpeg (libmp3lame) -> MP3 bytes.
+    # VieNeu không có tham số tốc độ khi tổng hợp, nên tăng/giảm tốc độ đọc bằng
+    # bộ lọc `atempo` của ffmpeg (đổi nhịp, giữ nguyên cao độ). atempo nhận 0.5–2.0.
     import io
 
     import soundfile as sf
 
     buffer = io.BytesIO()
     sf.write(buffer, audio, sample_rate, format="WAV", subtype="PCM_16")
+    tempo_filter: list[str] = []
+    if abs(speaking_rate - 1.0) > 1e-3:
+        tempo_filter = ["-filter:a", f"atempo={speaking_rate:g}"]
     proc = subprocess.run(
         [
             settings.ffmpeg_path, "-hide_banner", "-loglevel", "error",
             "-i", "pipe:0",
+            *tempo_filter,
             "-codec:a", "libmp3lame", "-b:a", settings.vieneu_mp3_bitrate,
             "-write_id3v2", "0", "-f", "mp3", "pipe:1",
         ],
@@ -2284,13 +2294,14 @@ def synthesize_with_vieneu(
     voice_name: str,
     style: str,
     settings: AppSettings,
+    speaking_rate: float = 1.0,
 ) -> bytes:
     import numpy as np
 
     model = get_vieneu_model(settings)
     arrays = [model.infer(chunk, voice=voice_name, style=style) for chunk in chunks]
     audio = np.concatenate(arrays) if len(arrays) > 1 else arrays[0]
-    return audio_array_to_mp3(audio, model.sample_rate, settings)
+    return audio_array_to_mp3(audio, model.sample_rate, settings, speaking_rate=speaking_rate)
 
 
 def strip_id3v2_tag(audio_bytes: bytes) -> bytes:
@@ -2356,6 +2367,7 @@ def synthesize_audiobook_mp3(
                 voice_name=selected_voice.name,
                 style=vieneu_style,
                 settings=settings,
+                speaking_rate=speaking_rate,
             )
         elif settings.tts_use_rest:
             audio_part = synthesize_with_gcloud_rest(
