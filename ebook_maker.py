@@ -151,7 +151,7 @@ VIENEU_VOICE_OPTIONS = {
     "Thùy Dung (tin tức)": VieneuVoiceOption("Thùy Dung", "FEMALE", "Nam", "tin_tuc", "nữ, Nam, tin tức"),
 }
 
-DEFAULT_VIENEU_VOICE_LABEL = "Ngọc Linh (kể chuyện)"
+DEFAULT_VIENEU_VOICE_LABEL = "Trúc Ly (tự nhiên)"
 
 
 @dataclass(frozen=True)
